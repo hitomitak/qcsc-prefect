@@ -15,7 +15,9 @@ continues with the next step. Two things differ from the source:
   obtained, the Hamiltonian and reference, the walker's initial occupancies and carryover,
   ``sqd_dim``, ``n_batches``, the walker seed, the subsampling keywords, and the solver's
   Davidson and carryover settings and extra arguments. A run with another key refuses it
-  instead of resuming from it. The source had no such check in the flow. A larger
+  instead of resuming from it. The source had no such check in the flow. The values that come
+  from UCCSD (the initial occupancies, a device walker's LUCJ parameters) are compared to
+  ``APPROX_ATOL``, the rest exactly. A larger
   ``n_recovery_steps`` adds steps; a smaller one than the steps already completed is refused.
   Where the solver runs (its mode, communicator grid, executable and block names) may change.
 - **A device walker resumes from its saved pool.** The file records where the walker's samples
@@ -46,6 +48,12 @@ FORMAT = "uhf-sqd-recovery-checkpoint/1"
 # user_args are appended to the driver's command line and can override the others.
 SOLVER_SETTINGS = ("integrals", "block", "iteration", "tolerance", "carryover_ratio")
 SOLVER_SETTINGS += ("carryover_type", "user_args")
+
+# The resume key's values that come from UCCSD on the reference: the walker's initial occupancies
+# and a device walker's LUCJ parameters. UCCSD on a multithreaded BLAS is not bitwise reproducible
+# from one run to the next (by about 1e-11 on a ROQUO login node), so the key keeps these values
+# and a run whose values differ by at most APPROX_ATOL resumes. The other entries must be equal.
+APPROX_ATOL = 1e-6
 
 
 def array_sha256(*arrays) -> str:
@@ -102,9 +110,7 @@ def resume_key(
         "subsampling": {name: subsampling[name] for name in sorted(subsampling)},
         "solver": {name: _plain(getattr(solver, name, None)) for name in SOLVER_SETTINGS},
         "initial": {
-            "occupancy_sha256": array_sha256(
-                *(np.asarray(o, dtype=np.float64) for o in initial_occupancy)
-            ),
+            "occupancy": [np.asarray(o, dtype=np.float64).tolist() for o in initial_occupancy],
             "carryover_sha256": array_sha256(
                 *(np.asarray(c, dtype=bool) for c in initial_carryover)
             ),
@@ -115,6 +121,55 @@ def resume_key(
 
 def _plain(value):
     return list(value) if isinstance(value, (list, tuple)) else value
+
+
+def _occupancy_sha256(value) -> str:
+    return array_sha256(*(np.asarray(o, dtype=np.float64) for o in value))
+
+
+def _ucj_parameter_sha256(value) -> str:
+    return array_sha256(np.asarray(value, dtype=np.float64))
+
+
+# The sections of the key with a value compared to APPROX_ATOL: the value's name, and the name and
+# digest of the field that checkpoints written before the value was kept have instead.
+_APPROX_FIELDS = {
+    "initial": ("occupancy", "occupancy_sha256", _occupancy_sha256),
+    "sampling": ("ucj_parameter", "ucj_parameter_sha256", _ucj_parameter_sha256),
+}
+
+
+def _max_delta(value, saved) -> float | None:
+    """The largest difference of two arrays of numbers, or None if their shapes differ."""
+    try:
+        now, then = np.asarray(value, dtype=np.float64), np.asarray(saved, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if now.shape != then.shape:
+        return None
+    return float(np.abs(now - then).max(initial=0.0))
+
+
+def _same_section(name: str, value, saved, deltas: dict[str, float]) -> bool:
+    """Whether one section of the key matches the checkpoint's; differences within
+    APPROX_ATOL are recorded in ``deltas``."""
+    if name not in _APPROX_FIELDS or not isinstance(value, dict) or not isinstance(saved, dict):
+        return value == saved
+    field_name, legacy_name, digest = _APPROX_FIELDS[name]
+    if field_name not in value:
+        return value == saved
+    rest = {k: v for k, v in value.items() if k != field_name}
+    if legacy_name in saved and field_name not in saved:
+        # Written before the value was kept: only its digest is there, compared exactly.
+        return {**rest, legacy_name: digest(value[field_name])} == saved
+    if field_name not in saved or rest != {k: v for k, v in saved.items() if k != field_name}:
+        return False
+    delta = _max_delta(value[field_name], saved[field_name])
+    if delta is None or delta > APPROX_ATOL:
+        return False
+    if delta:
+        deltas[f"{name}.{field_name}"] = delta
+    return True
 
 
 @dataclass
@@ -253,13 +308,23 @@ def load_checkpoint(path: Path, key: dict, logger) -> RecoveryState | None:
     except Exception as exc:  # an unreadable checkpoint must never block a fresh start
         logger.warning("[ckpt] ignoring unreadable checkpoint %s (%s)", path, exc)
         return None
+    deltas: dict[str, float] = {}
     diffs = sorted(
-        name for name in set(key) | set(saved_key) if key.get(name) != saved_key.get(name)
+        name
+        for name in set(key) | set(saved_key)
+        if not _same_section(name, key.get(name), saved_key.get(name), deltas)
     )
     if diffs:
         raise ValueError(
             f"Checkpoint {path} belongs to another run ({', '.join(diffs)} differ). Use another "
             "checkpoint_dir, or remove the file to start this walker from step 0."
+        )
+    for what, delta in sorted(deltas.items()):
+        logger.info(
+            "[ckpt] %s differs from the checkpoint's by %.1e (at most %.0e): the same run",
+            what,
+            delta,
+            APPROX_ATOL,
         )
     logger.info(
         "[ckpt] RESUME from %s: completed %d step(s), best_energy so far=%s",

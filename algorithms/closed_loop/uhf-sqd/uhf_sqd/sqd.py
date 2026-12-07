@@ -39,7 +39,6 @@ from qiskit_addon_sqd.counts import bit_array_to_arrays
 
 from .checkpoint import (
     RecoveryState,
-    array_sha256,
     checkpoint_path,
     checkpoint_samples,
     load_checkpoint,
@@ -568,9 +567,7 @@ def walker_sqd(
                     "quantum_source": quantum_source,
                     "shots": int(sampler_params.shots),
                     "circuit": circuit_params.model_dump(mode="json"),
-                    "ucj_parameter_sha256": array_sha256(
-                        np.asarray(ucj_parameter, dtype=np.float64)
-                    ),
+                    "ucj_parameter": np.asarray(ucj_parameter, dtype=np.float64).tolist(),
                 }
             ),
         )
