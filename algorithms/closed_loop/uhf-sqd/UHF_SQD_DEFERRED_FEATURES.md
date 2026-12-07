@@ -548,8 +548,10 @@ tutorial. The source's two examples are deferred, and tracked in
   sections 2 and 3, and uses the AF-group settings (ported as explicit parameters).
   - **Port it with** sample-pool loading (section 2) and checkpoint and resume (section 3).
   - **Done for [2Fe-2S] (#91):** `docs/tutorials/run_uhf_sqd_fe2s2_recovery.md` runs it on the
-    paper's public `ibm_fez` pool (Zenodo 10.5281/zenodo.24575580). [4Fe-4S] recovery needs
-    GPUs and is not ported yet.
+    paper's public `ibm_fez` pool (Zenodo 10.5281/zenodo.24575580).
+  - **Done for [4Fe-4S] (#91):** `docs/tutorials/run_uhf_sqd_fe4s4_recovery.md` runs it on the
+    paper's public `ibm_kingston` pool (same deposit), on the four GPUs of a ROQUO node
+    (`uhf_sqd_blocks.roquo-fe4s4.example.toml`) or on CPUs.
   - **Accepted when** it runs from the tutorial's NH2 (or another FCIDUMP in the repository) and
     a pool that the flow saved, and its energies match the run that produced the pool.
 - `examples/fe4s4_hci_from_bsuhf_reference/` uses the heat-bath CI app `sbd::gdb` (`544fa29` and
