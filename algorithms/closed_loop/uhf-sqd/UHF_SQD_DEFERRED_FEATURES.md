@@ -555,13 +555,15 @@ tutorial. The source's two examples are deferred, and tracked in
   - **Accepted when** it runs from the tutorial's NH2 (or another FCIDUMP in the repository) and
     a pool that the flow saved, and its energies match the run that produced the pool.
 - `examples/fe4s4_hci_from_bsuhf_reference/` uses the heat-bath CI app `sbd::gdb` (`544fa29` and
-  others). It is not SQD, it relies on non-public pool data, and its Fugaku job scripts include a
-  project group.
-  - **Port it with** SBD's HCI app (its build scripts and a solver block).
-  - **Accepted when** it can be reproduced from inputs that can be published: an FCIDUMP and,
-    if it needs one, a sample pool that are in the repository or produced by a documented run,
-    and job scripts without a project group. The 9 MB Fe4S4 FCIDUMP stays out of the repository
-    (#79).
+  others). It is not SQD: HCI is a classical comparison for the SQD energies, started from the
+  Hartree-Fock determinant, and the example is a set of Python and shell scripts, not a Prefect
+  workflow. Its Fugaku job scripts include a project group.
+  - **Not ported (#91).** `docs/tutorials/run_uhf_sqd_fe4s4_recovery.md`, "Comparing with
+    heat-bath CI", links to it at 149c564. Its inputs are public now: the FCIDUMP and the
+    BS-UHF-basis FCIDUMP are in Zenodo 10.5281/zenodo.24575580.
+  - **If it is made a workflow later:** a solver block for SBD's HCI app in `qcsc-prefect-sbd`
+    (with its build scripts), and a workflow of its own; it shares only the BS-UHF reference
+    (`qcsc_workflow_utility.uhf`) with `uhf-sqd`. Job scripts without a project group.
 
 - `examples/roquo_gpu_prefect_hello_demo/` belongs with section 7.
 - The large data files `algorithms/sbd/data/fcidump_Fe4S4_MO.txt` (replaced in `90b67f4`) and

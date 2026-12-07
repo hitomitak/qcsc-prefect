@@ -214,3 +214,18 @@ Then run the call of section 3 with
 settings (40 restarts, tolerance 1e-6) took 230 s and 25 GB for 0.06 mHa lower.
 
 The deeper runs of section 4 were made on GPUs only; their memory on CPUs was not measured.
+
+## Comparing with heat-bath CI
+
+The paper compares the SQD energies with heat-bath configuration interaction (HCI), a classical
+selected-CI method run on the same BS-UHF orbitals; it uses no quantum samples. The source's
+example of it, [`examples/fe4s4_hci_from_bsuhf_reference/`](https://github.com/kunalroy332/qcsc-prefect/tree/149c564f44da7a3d00328bec25934d57698049b5/examples/fe4s4_hci_from_bsuhf_reference), is not ported, because it
+is a set of scripts, not a Prefect workflow:
+
+- Python scripts (PySCF only) write the FCIDUMP in the BS-UHF basis and check its UHF and UCCSD
+  energies.
+- Shell scripts run HCI with SBD's `gdb_diag_uhf` on a compute node.
+
+Run it in the source repository: one of its scripts imports that repository's `sbd` package. The
+FCIDUMP in the BS-UHF basis that it writes, `fe4s4_bsuhf.uhf.fcidump`, and its summary are also
+in the Zenodo record of section 1.
