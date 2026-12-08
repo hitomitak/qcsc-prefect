@@ -198,9 +198,23 @@ One ROQUO node (4 GPUs per solve) gave, step by step:
 The 40 solves took 55 minutes, about 5 minutes per step; the energy was still going down at
 step 10.
 
-The paper's deepest runs (sqd_dim 8 x 10^9 on 64 Miyabi-G nodes, and 3 x 10^10 on 36 ROQUO nodes
-with an 8 x 18 grid, Davidson block 20) are references for scaling, not tutorials; several nodes
-per solve are not supported by `uhf-sqd` yet.
+### The paper's deepest runs (reference only)
+
+The paper's deepest runs are references for scaling, not tutorials, and were not run here. Their
+configurations, as the source author gave them:
+
+| | sqd_dim 8 x 10^9 | sqd_dim 3 x 10^10 |
+|---|---|---|
+| Machine | 64 Miyabi-G nodes, one GPU each | 36 ROQUO nodes, 144 GPUs |
+| SBD grid (adet x bdet) | 8 x 8 | 8 x 18 |
+| Batches | 1 | |
+| Recovery steps | 98 | |
+| Time per step | | about 5 to 7 hours |
+| Davidson block | 20 | 20 |
+| Final energy | -327.231551 Ha | |
+
+The Miyabi-G command of the [source README](https://github.com/kunalroy332/qcsc-prefect/blob/149c564f44da7a3d00328bec25934d57698049b5/examples/sbd_uhf_recover_any_molecule/README.md) matches the 8 x 10^9 run, except that it sets
+60 recovery steps. `uhf-sqd` does not support solves on several nodes yet.
 
 ## One pass on CPUs
 
