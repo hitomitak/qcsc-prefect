@@ -125,9 +125,9 @@ and coroutines started with `asyncio.run` see it; processes and other hosts do n
 | A solve of the lease's block pair asks for what the lease cannot give | `AllocationConfigError`; nothing is submitted. There is no silent fallback to one job per solve |
 | `lease.json` cannot be written before `sbatch` | `AllocationError`; nothing is submitted |
 | `sbatch` fails or its answer is lost | The flow looks up the job by its unique name, `qcsc-lease-<lease id>`. If it finds exactly one, it uses that job. Otherwise it raises `AllocationError` and does not submit again; unless `sbatch` answered with an error, the name is written to `unconfirmed` for a manual check |
-| The holder does not start within `acquire_timeout_s` | It is cancelled, and the flow raises `AllocationTimeoutError` |
+| The holder does not start within `acquire_timeout_s` | It is cancelled, and the flow raises `AllocationTimeoutError`. If its end is not confirmed, the error says so, as `unconfirmed` in `lease.json` does |
 | A solve times out, or its coroutine is cancelled | That step alone is cancelled (`scancel <job>.<step>`). If the step has no id yet, or its end is not confirmed, the whole job is cancelled |
-| The flow fails or is cancelled | The holder is cancelled at once, and its end is confirmed within `cancel_budget_s` (15 s by default, every Slurm command included) |
+| The flow fails or is cancelled | The holder is cancelled at once, and its end is confirmed within `cancel_budget_s` (15 s by default, every Slurm command included). A solve that has not started its step by then starts none (`AllocationLostError`), even if Slurm still shows the holder running |
 | `lease.json` or the stop file cannot be written later | The cancel goes on; a release without a stop file cancels the holder |
 | The flow process is killed | The steps end with their `srun`, and the holder ends after `lease_ttl_s` |
 | Too little walltime is left for the next solve | `AllocationExpiringError`; no step is started |

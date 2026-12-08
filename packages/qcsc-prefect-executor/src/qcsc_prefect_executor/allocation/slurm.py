@@ -15,7 +15,7 @@ import dataclasses
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -260,8 +260,11 @@ class SlurmLeaseBackend:
         timeout_seconds: float | None,
         accounting_timeout: float,
         cancel_timeout: float,
+        before_launch: Callable[[], None] | None = None,
     ) -> StepOutcome:
         """Run one solver call as a step of ``job_id`` and wait for its end.
+
+        ``before_launch`` is called right before srun starts; if it raises, srun is not started.
 
         srun starts without this process's ``SLURM_*`` and ``SRUN_*`` variables, so that only
         the lease's options apply. On a timeout or a cancel of the awaiting coroutine the step
@@ -287,6 +290,8 @@ class SlurmLeaseBackend:
         env = {**os.environ}
         for key in scrubbed_environment(("SLURM_", "SRUN_")):
             env.pop(key, None)
+        if before_launch is not None:
+            before_launch()
         started = time.monotonic()
         proc = await self._launch(cmd, work_dir / SRUN_STDERR, env)
         try:

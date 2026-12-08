@@ -13,7 +13,10 @@ The lease ties the flow's lifetime, as Prefect manages it, to the holder job and
   within ``cancel_budget_s``; if this host dies, the holder ends itself once the heartbeat
   file has not changed for ``lease_ttl_s``;
 - a query that Slurm does not answer is never read as success: what could not be confirmed is
-  written to ``lease.json`` (``unconfirmed``) for a manual check.
+  written to ``lease.json`` (``unconfirmed``) for a manual check;
+- a step starts only if :meth:`HPCAllocation._admit_step` admits it, right before ``srun``,
+  and a close marks the lease CLOSING before its first Slurm call, both under one lock: a step
+  is admitted before the close begins, and is then cancelled with the job, or never starts.
 
 Slurm comes first: a failure to write ``lease.json`` or the stop file never keeps a job from
 being cancelled. The only write that must succeed is the first record, before ``sbatch``,
@@ -52,6 +55,7 @@ from qcsc_prefect_adapters.slurm.steps import (
     disallowed_step_options,
 )
 
+from qcsc_prefect_executor.allocation.artifacts import create_table_artifact_within
 from qcsc_prefect_executor.allocation.slurm import (
     SlurmLeaseBackend,
     StepCancelUnconfirmed,
@@ -151,15 +155,6 @@ def _check_running_retries() -> None:
         *(c.task for c in (task_ctx,) if c is not None),
         *(c.flow for c in (flow_ctx,) if c is not None and c.flow is not None),
     )
-
-
-def _in_prefect_run() -> bool:
-    try:
-        from prefect.context import FlowRunContext, TaskRunContext
-
-        return TaskRunContext.get() is not None or FlowRunContext.get() is not None
-    except Exception:
-        return False
 
 
 def _logger() -> logging.Logger | logging.LoggerAdapter:
@@ -288,6 +283,7 @@ class HPCAllocation:
         self._record_write_failed = False
         self._submitted_at: float | None = None
         self._started_at: float | None = None
+        self._end_unconfirmed: str | None = None  # what the close could not confirm
 
     # ---- context ------------------------------------------------------------------------
 
@@ -518,16 +514,19 @@ class HPCAllocation:
             if info.state.startswith("RUNNING") and started_file.exists():
                 problem = self._memory_problem(info.memory)
                 if problem:
-                    await self._close_job(
+                    not_ended = await self._close_job(
                         graceful=False,
                         reason=problem,
                         final=LeaseState.FAILED,
                         budget=self.step_cancel_timeout_s,
                     )
-                    raise AllocationConfigError(problem)
+                    raise AllocationConfigError(f"{problem}; {self._end_of_holder(not_ended)}")
                 with self._lock:
-                    if self.state is LeaseState.PENDING:
+                    closed = self.state is not LeaseState.PENDING
+                    if not closed:
                         self.state = LeaseState.RUNNING
+                if closed:  # a close ran while Slurm answered
+                    raise AllocationLostError("The allocation was closed while waiting to start.")
                 self._started_at = time.monotonic()
                 wait = self._started_at - (self._submitted_at or self._started_at)
                 with self._lock:
@@ -548,7 +547,7 @@ class HPCAllocation:
                     f"The holder job {self.job_id} ended before it started: {info.state}"
                 )
             await self.backend.sleep_until(deadline, self.backend.poll_interval)
-        await self._close_job(
+        not_ended = await self._close_job(
             graceful=False,
             reason=f"not started within {self.acquire_timeout_s} s",
             final=LeaseState.FAILED,
@@ -556,7 +555,17 @@ class HPCAllocation:
         )
         raise AllocationTimeoutError(
             f"The holder job {self.job_id} did not start within {self.acquire_timeout_s} s; "
-            "it was cancelled."
+            f"{self._end_of_holder(not_ended)}."
+        )
+
+    def _end_of_holder(self, not_ended: str | None) -> str:
+        """What a close did to the holder, for an error message: no more than it confirmed."""
+
+        if not_ended is None:
+            return "it was cancelled"
+        return (
+            f"its end was not confirmed ({not_ended}); check it with squeue/sacct "
+            f"(record: {self.lease_dir / LEASE_RECORD})"
         )
 
     def _memory_problem(self, allocated: str) -> str | None:
@@ -565,12 +574,12 @@ class HPCAllocation:
         if have is None:
             return (
                 f"Slurm did not report the memory of the holder job {self.job_id}, so "
-                f"step_memory={self.step_memory} cannot be checked; the holder was released"
+                f"step_memory={self.step_memory} cannot be checked"
             )
         if need is not None and need > have:
             return (
                 f"step_memory={self.step_memory} exceeds the {allocated} allocated to the "
-                f"holder job {self.job_id}; the holder was released"
+                f"holder job {self.job_id}"
             )
         return None
 
@@ -626,6 +635,7 @@ class HPCAllocation:
                 timeout_seconds=timeout_seconds,
                 accounting_timeout=self.accounting_timeout_s,
                 cancel_timeout=self.step_cancel_timeout_s,
+                before_launch=self._admit_step,
             )
         except StepCancelUnconfirmed as exc:
             # The step alone could not be stopped for sure: end the whole job (one slot, so
@@ -665,6 +675,21 @@ class HPCAllocation:
                     f"{outcome.step_id} ({outcome.state} {outcome.exit_code})."
                 )
         return await self._result(prepared, outcome, metrics_artifact_key)
+
+    def _admit_step(self) -> None:
+        """The one place that decides whether a step may start; the backend calls it right
+        before ``srun``, after every Slurm query of the solve.
+
+        A close sets CLOSING under the same lock before its first Slurm call. So a step is
+        either admitted before the close begins, and the close then cancels it with the job,
+        or not started: an answer that Slurm gave before the close (RUNNING) cannot start one.
+        """
+
+        with self._lock:
+            if self._closed or self.state is not LeaseState.RUNNING:
+                raise AllocationLostError(
+                    f"The allocation is {self.state.value}; no step was started."
+                )
 
     async def _holder_lost_after(self, outcome: StepOutcome) -> str | None:
         """After a failed step: None if the holder still runs with time left, so that the
@@ -793,9 +818,12 @@ class HPCAllocation:
         final: LeaseState,
         budget: float,
         force: bool = False,
-    ) -> None:
+    ) -> str | None:
         """End the holder job and confirm its end within ``budget`` seconds, Slurm command
         waits included. The one place where the lease ends its job.
+
+        Returns None if the end was confirmed, otherwise what was not (as in ``unconfirmed``
+        of ``lease.json``). A lease that is already closed returns what its close found.
 
         ``graceful`` first writes the stop file and waits up to ``release_timeout_s`` for the
         holder to end by itself; otherwise, or if that fails, the job is cancelled at once. A
@@ -808,7 +836,7 @@ class HPCAllocation:
         deadline = time.monotonic() + budget
         with self._lock:
             if self._closed and not force:
-                return
+                return self._end_unconfirmed
             was = self.state
             self.state = LeaseState.CLOSING
             job_id = self.job_id
@@ -816,6 +844,7 @@ class HPCAllocation:
         unconfirmed: list[str] = []
         cancelled: list[str] = []
         name_only = False
+        finished = False
         try:
             if graceful and job_id and self._touch_stop():
                 release_deadline = min(deadline, time.monotonic() + self.release_timeout_s)
@@ -839,11 +868,19 @@ class HPCAllocation:
                         unconfirmed.append(f"{jid}:{info.state}")
                 # No job id and no job listed: sbatch may still answer, or squeue failed.
                 name_only = not ids and (ids is None or was is LeaseState.SUBMITTING)
+            finished = True
         finally:
             self._stop_heartbeat()
+            what = ",".join(unconfirmed) if unconfirmed else None
+            if what is None and not finished and job_id not in ended:
+                what = f"{job_id or self.job_name}:close interrupted"
+            not_ended = what or (
+                f"job id not known, job name {self.job_name}" if name_only else None
+            )
             with self._lock:
                 self.state = final
                 self._closed = True
+                self._end_unconfirmed = not_ended
             self._event(
                 "closed",
                 reason=reason,
@@ -852,18 +889,16 @@ class HPCAllocation:
                 cancelled=cancelled,
                 ended=ended,
             )
-            if unconfirmed or name_only:
-                what = ",".join(unconfirmed) if unconfirmed else None
+            if not_ended is not None:
                 self._mark_unconfirmed(
-                    f"{reason}; end not confirmed"
-                    if unconfirmed
-                    else f"{reason}; job id not known",
+                    f"{reason}; end not confirmed" if what else f"{reason}; job id not known",
                     what,
                 )
                 _logger().error(
                     f"Allocation {self.lease_id}: end of {what or self.job_name} not confirmed; "
                     f"check with squeue/sacct (record: {self.lease_dir / LEASE_RECORD})"
                 )
+        return not_ended
 
     def _touch_stop(self) -> bool:
         try:
@@ -938,48 +973,8 @@ class HPCAllocation:
         self._heartbeat_stop.set()
 
     async def _artifact(self, key: str, row: dict[str, Any]) -> None:
-        """A table artifact, only inside a Prefect run and within ``artifact_timeout_s``.
-
-        The upload runs in a daemon thread of its own, not in the loop's executor: a slow API
-        must not hold the next solve, nor the end of an ``asyncio.run`` that waits for its
-        executor's threads.
-        """
-
-        if not _in_prefect_run():
-            return
-        from prefect.artifacts import create_table_artifact
-
-        loop = asyncio.get_running_loop()
-        done: asyncio.Future = loop.create_future()
-
-        def settle(error: BaseException | None) -> None:
-            if not done.done():
-                if error is None:
-                    done.set_result(None)
-                else:
-                    done.set_exception(error)
-
-        def upload() -> None:
-            error: BaseException | None = None
-            try:
-                created = create_table_artifact(
-                    table=[list(row.keys()), list(row.values())], key=key
-                )
-                if asyncio.iscoroutine(created):
-                    asyncio.run(created)
-            except BaseException as exc:
-                error = exc
-            try:
-                loop.call_soon_threadsafe(settle, error)
-            except RuntimeError:  # the loop has ended; nobody waits any more
-                pass
-
-        context = contextvars.copy_context()  # the Prefect run context
-        threading.Thread(
-            target=context.run, args=(upload,), name=f"artifact-{key}", daemon=True
-        ).start()
         try:
-            await asyncio.wait_for(done, timeout=self.artifact_timeout_s)
+            await create_table_artifact_within(key, row, timeout=self.artifact_timeout_s)
         except Exception as exc:  # the artifact is a record, not a result
             _logger().warning(f"Allocation {self.lease_id}: artifact {key} not created: {exc}")
 

@@ -37,6 +37,7 @@ from qcsc_prefect_executor.allocation import (
     current_allocation,
     require_no_retries,
 )
+from qcsc_prefect_executor.allocation import artifacts as artifacts_mod
 from qcsc_prefect_executor.allocation import lease as lease_mod
 from qcsc_prefect_executor.allocation.slurm import SlurmLeaseBackend, decide_exit_status
 
@@ -731,6 +732,43 @@ def test_a_flow_stopped_while_sbatch_answers_cancels_the_job_found_by_name(tmp_p
     assert isinstance(errors[0], AllocationLostError)
 
 
+def test_a_close_while_a_solve_asks_slurm_starts_no_step(tmp_path):
+    # The second solve's holder check waits for Slurm while the flow is cancelled. The cancel
+    # of the holder is not confirmed, and the check then gets a stale RUNNING: no step may
+    # start after the close.
+    slurm = FakeSlurm()
+    slurm.scancel_ends_jobs = False
+    slurm.stop_file_ends_jobs = False
+    lease = make_lease(tmp_path, slurm)
+    real_query = slurm.query_job
+    armed, asking, answer = False, threading.Event(), threading.Event()
+
+    async def query_job(jid, *, timeout=None):
+        nonlocal armed
+        if armed:
+            armed = False
+            info = await real_query(jid, timeout=timeout)  # RUNNING, before the close
+            asking.set()
+            await asyncio.to_thread(answer.wait, 10)
+            return info
+        return await real_query(jid, timeout=timeout)
+
+    slurm.query_job = query_job
+    errors: list[BaseException] = []
+    with lease:
+        asyncio.run(lease.run(prepared(tmp_path, "job1")))
+        armed = True
+        thread = _solve_in_thread(lease, prepared(tmp_path, "job2"), errors)
+        assert asking.wait(5)
+        asyncio.run(lease.close(failed=True))
+        assert lease.state is LeaseState.RELEASED and record(lease)["unconfirmed"]
+        answer.set()
+        thread.join(10)
+
+    assert len(slurm.steps) == 1  # job1 only
+    assert isinstance(errors[0], AllocationLostError) and "no step was started" in str(errors[0])
+
+
 # ---- the holder in the queue and in its time ----------------------------------------------
 
 
@@ -746,6 +784,23 @@ def test_a_holder_that_does_not_start_in_time_is_cancelled(tmp_path):
     assert slurm.count("scancel", "500") == 1
     assert slurm.jobs["500"]["state"].startswith("CANCELLED")
     assert lease.state is LeaseState.FAILED and slurm.steps == {}
+    assert record(lease)["unconfirmed"] is None
+
+
+def test_a_holder_whose_cancel_after_the_queue_timeout_is_not_confirmed_says_so(tmp_path):
+    slurm = FakeSlurm()
+    slurm.start_jobs = False
+    slurm.scancel_ends_jobs = False  # the job stays PENDING
+    lease = make_lease(tmp_path, slurm, acquire_timeout_s=0.3)
+
+    with lease:
+        with pytest.raises(AllocationTimeoutError) as raised:
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    message = str(raised.value)
+    assert "was cancelled" not in message
+    assert "not confirmed (500:PENDING)" in message and "lease.json" in message
+    assert record(lease)["unconfirmed"]["job_ids"] == "500:PENDING"
 
 
 def test_too_little_time_left_starts_no_step(tmp_path):
@@ -838,11 +893,40 @@ def test_a_holder_whose_memory_is_too_small_or_unknown_is_released(tmp_path, mem
     lease = make_lease(tmp_path, slurm)
 
     with lease:
-        with pytest.raises(AllocationConfigError, match=message):
+        with pytest.raises(AllocationConfigError, match=message) as raised:
             asyncio.run(lease.run(prepared(tmp_path)))
 
     assert slurm.count("scancel", "500") == 1 and slurm.steps == {}
-    assert lease.state is LeaseState.FAILED
+    assert lease.state is LeaseState.FAILED and str(raised.value).endswith("it was cancelled")
+
+
+def test_a_too_small_holder_whose_cancel_is_not_confirmed_says_so(tmp_path):
+    slurm = FakeSlurm()
+    slurm.memory = "100G"
+    slurm.scancel_ends_jobs = False
+    slurm.stop_file_ends_jobs = False
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        with pytest.raises(AllocationConfigError, match="not confirmed \\(500:RUNNING\\)"):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+
+def test_an_interrupted_close_is_recorded_as_not_confirmed(tmp_path):
+    slurm = FakeSlurm()
+    slurm.scancel_ends_jobs = False
+    slurm.stop_file_ends_jobs = False
+    lease = make_lease(tmp_path, slurm, cancel_budget_s=30.0)
+
+    async def solve_then_cancel_the_close():
+        await lease.run(prepared(tmp_path))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(lease.close(failed=True), 0.2)
+
+    asyncio.run(solve_then_cancel_the_close())
+
+    assert record(lease)["unconfirmed"]["job_ids"] == "500:close interrupted"
+    assert lease.state is LeaseState.RELEASED
 
 
 # ---- one solve at a time, no retries ------------------------------------------------------
@@ -1087,7 +1171,7 @@ def test_login_side_slurm_variables_do_not_change_the_holder_or_the_steps(tmp_pa
 def test_artifacts_are_made_only_in_a_prefect_run_and_never_hold_the_lease(
     tmp_path, monkeypatch, artifacts
 ):
-    monkeypatch.setattr(lease_mod, "_in_prefect_run", lambda: True)
+    monkeypatch.setattr(artifacts_mod, "in_prefect_run", lambda: True)
     slow = []
 
     def slow_artifact(**kwargs):
