@@ -20,6 +20,7 @@ checkpoints; read that first.
 > |---|---|
 > | BS-UHF reference, the starting point of the recovery (not a final energy) | -327.0809170, <S^2> = 8.8770 (source author: -327.080917, 8.877) |
 > | One pass, sqd_dim = 10^8 (section 3) | -327.0896644 (seed 24); -327.0866875 and -327.0880604 (seeds 25, 26) |
+> | sqd_dim = 10^8, 1 batch, 12 steps (section 4) | -327.1028320 at step 6, -327.1153661 at step 12 |
 > | sqd_dim = 3 x 10^8, 4 batches, 10 steps (section 4) | -327.1247728 at step 8, -327.1340203 at step 10 |
 >
 > The source code, run unmodified with the same inputs and settings, gives the same one-pass
@@ -80,7 +81,8 @@ uhf-sqd-create-blocks uhf_sqd_fe4s4.toml
 
 Each solve is one Slurm job on the four GPUs of a node: four ranks, 36 OpenMP threads each, SBD's
 grid 2 x 2, and the source's Davidson settings (block 20, 5 restarts, tolerance 1e-2, carryover
-ratio 0.5, carryover type 1).
+ratio 0.5, carryover type 1). Keep them: the `uhf-sqd-create-blocks` defaults (block 4, 1 restart)
+do not converge at this size.
 
 ## 3. One recovery pass at sqd_dim = 10^8
 
@@ -144,8 +146,37 @@ lower: the subspace, not the solver, limits these energies.
 ## 4. Deeper runs
 
 For several recovery steps, add `n_recovery_steps`, `n_batches` and `checkpoint_dir` as in the
-[2Fe-2S] tutorial. The source README's ROQUO command uses sqd_dim = 3 x 10^8 with 4 batches;
-with the call of section 3 changed to
+[2Fe-2S] tutorial. If the run stops, the same call continues after the last completed step.
+
+### The paper's sqd_dim = 10^8 run: 12 steps, one batch
+
+The paper's value at sqd_dim = 10^8 comes from several recovery steps with one batch, not from one
+pass. Change the call of section 3 to
+
+```python
+    sqd_dim=100_000_000,
+    n_recovery_steps=12,
+    n_batches=1,
+    checkpoint_dir="/path/to/ckpt",
+```
+
+On CPUs (Apple M5 Max, 12 OpenMP threads, 1 MPI rank, seed 24) it took 82 minutes and 16 GB:
+
+| Step | Energy (Ha) | Step | Energy (Ha) |
+|---|---|---|---|
+| 1 | -327.0896644 | 7 | -327.1053676 |
+| 2 | -327.0916789 | 8 | -327.1093669 |
+| 3 | -327.0947679 | 9 | -327.1107297 |
+| 4 | -327.0979825 | 10 | -327.1122473 |
+| 5 | -327.1003728 | 11 | -327.1135299 |
+| 6 | -327.1028320 | 12 | -327.1153661 |
+
+The source author's run of these settings reached -327.1039 Ha after 6 steps and about
+-327.124 Ha after about 12; the trajectory depends on the seed.
+
+### The source README's ROQUO command: sqd_dim = 3 x 10^8, 4 batches
+
+The source README's ROQUO command uses sqd_dim = 3 x 10^8 with 4 batches:
 
 ```python
     sqd_dim=300_000_000,
@@ -154,7 +185,7 @@ with the call of section 3 changed to
     checkpoint_dir="/path/to/ckpt",
 ```
 
-one ROQUO node (4 GPUs per solve) gave, step by step:
+One ROQUO node (4 GPUs per solve) gave, step by step:
 
 | Step | Energy (Ha) | Step | Energy (Ha) |
 |---|---|---|---|
@@ -165,7 +196,7 @@ one ROQUO node (4 GPUs per solve) gave, step by step:
 | 5 | -327.1141693 | 10 | -327.1340203 |
 
 The 40 solves took 55 minutes, about 5 minutes per step; the energy was still going down at
-step 10. If the run stops, the same call continues after the last completed step.
+step 10.
 
 The paper's deepest runs (sqd_dim 8 x 10^9 on 64 Miyabi-G nodes, and 3 x 10^10 on 36 ROQUO nodes
 with an 8 x 18 grid, Davidson block 20) are references for scaling, not tutorials; several nodes
@@ -213,7 +244,8 @@ Then run the call of section 3 with
 24, as on the GPUs; on other CPUs, expect the same energy to about 1e-8 Ha. Tight Davidson
 settings (40 restarts, tolerance 1e-6) took 230 s and 25 GB for 0.06 mHa lower.
 
-The deeper runs of section 4 were made on GPUs only; their memory on CPUs was not measured.
+The 12-step run of section 4 also ran on CPUs (82 minutes, 16 GB). The sqd_dim = 3 x 10^8 run
+was made on GPUs only; its memory on CPUs was not measured.
 
 ## Comparing with heat-bath CI
 
