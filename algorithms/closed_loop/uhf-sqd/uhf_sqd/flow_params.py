@@ -8,7 +8,7 @@ backward compatible. The defaults of the remaining fields are the source's.
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from qcsc_workflow_utility.uhf import DEFAULT_UHF_CACHE_DIR
 
 # Unknown keys are rejected (not silently dropped): a misspelled or unsupported option in a params
@@ -244,6 +244,87 @@ class ReferenceParameters(BaseModel):
     )
 
 
+class AllocationParameters(BaseModel):
+    """Run the solves of the flow as steps of one Slurm allocation (opt-in).
+
+    The solver block stays a Slurm block; one holder job is submitted for the flow, and each
+    solve runs in it as an ``srun --jobid`` step instead of its own ``sbatch`` job. First
+    version: one node, one GPU, one walker, and no Prefect retries.
+    """
+
+    model_config = _STRICT
+
+    walltime: str = Field(
+        description="Time limit of the holder job (HH:MM:SS): the whole flow must fit in it.",
+        title="Allocation Walltime",
+        min_length=1,
+    )
+    step_memory: str = Field(
+        description=(
+            "Memory of every solver step (srun --mem), for example '300G'. It must fit in the "
+            "memory that Slurm allocates to the holder job."
+        ),
+        title="Memory per Solve",
+        min_length=1,
+    )
+    work_dir: str | None = Field(
+        default=None,
+        description=(
+            "Directory for the allocation's records (lease.json, heartbeat), on a file system "
+            "that the login node and the compute nodes both see. Default: <solver root_dir>/leases."
+        ),
+        title="Allocation Directory",
+    )
+    acquire_timeout_s: float = Field(
+        default=3600.0,
+        description="Seconds the holder job may wait in the queue before it is cancelled.",
+        title="Queue Timeout",
+        gt=0,
+    )
+    lease_ttl_s: int = Field(
+        default=300,
+        description=(
+            "The holder job ends itself when the flow's heartbeat has not changed for this many "
+            "seconds, for example after the flow process was killed."
+        ),
+        title="Heartbeat TTL",
+        ge=60,
+    )
+    heartbeat_interval_s: float = Field(
+        default=15.0,
+        description="How often the flow rewrites the heartbeat file; under half of lease_ttl_s.",
+        title="Heartbeat Interval",
+        gt=0,
+    )
+    holder_poll_s: int = Field(
+        default=10,
+        description=(
+            "How often the holder job looks at the heartbeat and the stop file: at most this "
+            "long from the end of the flow to the release of the allocation."
+        ),
+        title="Holder Poll Interval",
+        ge=1,
+    )
+    poll_interval_s: float = Field(
+        default=5.0,
+        description=(
+            "How often the flow asks Slurm while it waits: for the holder job to start, and for "
+            "a job or a step to end."
+        ),
+        title="Slurm Poll Interval",
+        gt=0,
+    )
+
+    @model_validator(mode="after")
+    def _heartbeat_within_ttl(self) -> "AllocationParameters":
+        if self.heartbeat_interval_s * 2 >= self.lease_ttl_s:
+            raise ValueError(
+                f"heartbeat_interval_s ({self.heartbeat_interval_s}) must be under half of "
+                f"lease_ttl_s ({self.lease_ttl_s})."
+            )
+        return self
+
+
 class FlowParameters(BaseModel):
     """Workflow Parameters."""
 
@@ -352,3 +433,21 @@ class FlowParameters(BaseModel):
             "must have integrals='unrestricted' (a -D_UHF SBD driver)."
         ),
     )
+
+    allocation: AllocationParameters | None = Field(
+        default=None,
+        description=(
+            "Run every solve in one Slurm allocation instead of one job per solve. Unset: one "
+            "job per solve, as before."
+        ),
+        title="One Allocation for the Solves",
+    )
+
+    @model_validator(mode="after")
+    def _one_walker_in_an_allocation(self) -> "FlowParameters":
+        if self.allocation is not None and self.de_params.num_walkers != 1:
+            raise ValueError(
+                "allocation runs one solve at a time: set de_params.num_walkers = 1 "
+                f"(got {self.de_params.num_walkers})."
+            )
+        return self

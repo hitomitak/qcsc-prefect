@@ -9,6 +9,7 @@ source's baseline ran on the same runner (``SBD_TASK_RUNNER=concurrent``), and R
 
 import os
 import pathlib
+from contextlib import nullcontext
 from typing import Self
 
 import numpy as np
@@ -18,6 +19,7 @@ from prefect.cache_policies import RUN_ID, Inputs
 from prefect.futures import PrefectFutureList
 from prefect.task_runners import ThreadPoolTaskRunner
 from pydantic import BaseModel, Field
+from qcsc_prefect_executor.allocation import hpc_allocation, require_no_retries
 from qcsc_prefect_sbd import SBDSolverJob
 from qcsc_workflow_utility import parse_block_ref
 from qcsc_workflow_utility.chem import NpStrict1DArrayF64, NpStrict2DArrayF64
@@ -177,20 +179,40 @@ def uhf_sqd_de(
         n_reps=parameters.circ_params.n_lucj_layers,
     )
 
-    # Start differential evoluation
-    for i in range(parameters.de_params.iterations):
-        logger.info(f"Running differential evolution trial {i}")
-
-        state = differential_evolution_trial(
-            trial_index=i,
-            parameters=parameters,
-            elec_props=elec_props,
-            aa_indices=aa_indices,
-            ab_indices=ab_indices,
-            state=state,
+    # With [allocation], every solve of the solver block runs inside one allocation of its HPC.
+    lease = nullcontext()
+    if parameters.allocation is not None:
+        allocation = parameters.allocation
+        # A retried trial or walker would solve again in the same allocation.
+        require_no_retries(uhf_sqd_de, differential_evolution_trial, walker_sqd)
+        lease = hpc_allocation(
+            hpc_profile_block_name=solver.hpc_profile_block_name,
+            execution_profile_block_name=solver.execution_profile_block_name,
+            work_dir=allocation.work_dir or pathlib.Path(solver.root_dir) / "leases",
+            walltime=allocation.walltime,
+            step_memory=allocation.step_memory,
+            acquire_timeout_s=allocation.acquire_timeout_s,
+            lease_ttl_s=allocation.lease_ttl_s,
+            heartbeat_interval_s=allocation.heartbeat_interval_s,
+            holder_poll_s=allocation.holder_poll_s,
+            poll_interval_s=allocation.poll_interval_s,
         )
 
-        logger.info(f"Current best energy = {state.best_energy()} (walker {state.best_index})")
+    # Start differential evoluation
+    with lease:
+        for i in range(parameters.de_params.iterations):
+            logger.info(f"Running differential evolution trial {i}")
+
+            state = differential_evolution_trial(
+                trial_index=i,
+                parameters=parameters,
+                elec_props=elec_props,
+                aa_indices=aa_indices,
+                ab_indices=ab_indices,
+                state=state,
+            )
+
+            logger.info(f"Current best energy = {state.best_energy()} (walker {state.best_index})")
 
     return state.best_energy()
 

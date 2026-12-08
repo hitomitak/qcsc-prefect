@@ -12,6 +12,7 @@ dependencies = [
     "qiskit-addon-sqd",
     "prefect[aws]>=3.4.14",
     "pydantic_numpy",
+    "qcsc-prefect-executor",
     "qcsc-prefect-qiskit",
     "qcsc-prefect-sbd",
     "qcsc_workflow_utility",

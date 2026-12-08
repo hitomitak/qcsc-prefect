@@ -714,5 +714,7 @@ setting only chooses the BLAS kernels.
 ### Site-specific Slurm profiles
 
 Clusters with their own submission rules need site-specific settings in `[solver]`. Examples are
-in-allocation `srun` launches, reservations and nodes without outbound access. ROQUO as a Slurm
-profile is tracked in issue #81.
+reservations and nodes without outbound access. ROQUO as a Slurm profile is tracked in issue #81.
+To run every solve of the flow in one Slurm allocation instead of one job per solve, set the
+`allocation` parameter; see
+[Solves in one Slurm allocation](../howto/howto_run_solvers_in_one_allocation_slurm.md).

@@ -7,12 +7,14 @@ NH2 doublet FCIDUMP (7 orbitals, 5 + 4 electrons).
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from qcsc_prefect.integrations.qiskit.sources import QuantumSourceBlock, QuantumSourceConfig
+from qcsc_prefect_executor.allocation import AllocationConfigError
 from qcsc_prefect_sbd import SBDResult, SBDSolverJob
 from qcsc_workflow_utility import uhf
 from uhf_sqd import main, sqd
@@ -72,7 +74,7 @@ def flow(monkeypatch, tmp_path):
     for name in ("recover_configurations", "postselect_bitstrings", "subsample_open_shell"):
         monkeypatch.setattr(sqd, name, getattr(sqd, name).fn)
 
-    def run(solver_block_ref="sbd_solver_job/sbd-uhf-solver", iterations=2, **extra):
+    def run(solver_block_ref="sbd_solver_job/sbd-uhf-solver", iterations=2, walkers=4, **extra):
         parameters = FlowParameters(
             **{
                 "fcidump": NH2,
@@ -80,7 +82,7 @@ def flow(monkeypatch, tmp_path):
                 "quantum_source": "uhf-sqd-random",
                 "solver_block_ref": solver_block_ref,
                 "sampler": {"shots": 2000},
-                "de_params": {"num_walkers": 4, "iterations": iterations},
+                "de_params": {"num_walkers": walkers, "iterations": iterations},
                 "reference": {"cache_dir": None},
                 **extra,
             }
@@ -176,3 +178,77 @@ def test_the_flow_hands_saved_pools_and_checkpoints_to_every_walker(flow, monkey
     assert sorted(p.name for p in ckpt.iterdir()) == [
         f"ckpt_t{t:02d}_w{w}.npz" for t in range(2) for w in range(4)
     ]
+
+
+ALLOCATION = {"walltime": "01:00:00", "step_memory": "300G"}
+
+
+def slurm_solver(monkeypatch, tmp_path):
+    """The fake solver, as a Slurm block, and a stand-in for the allocation lease."""
+
+    inputs = fake_solver(monkeypatch)
+    fake = type(SBDSolverJob.load("sbd-uhf-solver"))
+    fake.hpc_profile_block_name = "hpc-roquo-gpu-sbd-uhf"
+    fake.execution_profile_block_name = "exec-sbd-uhf-roquo-gpu"
+    fake.root_dir = str(tmp_path / "work")
+    opened, inside, solved_inside = [], [], []
+    solve = fake.run
+
+    async def run(self, **kwargs):
+        solved_inside.append(bool(inside))
+        return await solve(self, **kwargs)
+
+    fake.run = run
+
+    @contextlib.contextmanager
+    def fake_hpc_allocation(**kwargs):
+        opened.append(kwargs)
+        inside.append(True)
+        try:
+            yield
+        finally:
+            inside.clear()
+
+    monkeypatch.setattr(main, "hpc_allocation", fake_hpc_allocation)
+    return inputs, opened, solved_inside
+
+
+def test_with_an_allocation_every_solve_runs_inside_one_lease(flow, monkeypatch, tmp_path):
+    inputs, opened, solved_inside = slurm_solver(monkeypatch, tmp_path)
+
+    flow(iterations=1, walkers=1, n_recovery_steps=2, allocation=ALLOCATION)
+
+    assert len(inputs) == 2 and solved_inside == [True, True]
+    assert opened == [
+        {
+            "hpc_profile_block_name": "hpc-roquo-gpu-sbd-uhf",
+            "execution_profile_block_name": "exec-sbd-uhf-roquo-gpu",
+            "work_dir": tmp_path / "work" / "leases",
+            "walltime": "01:00:00",
+            "step_memory": "300G",
+            "acquire_timeout_s": 3600.0,
+            "lease_ttl_s": 300,
+            "heartbeat_interval_s": 15.0,
+            "holder_poll_s": 10,
+            "poll_interval_s": 5.0,
+        }
+    ]
+
+
+def test_without_an_allocation_no_lease_is_opened(flow, monkeypatch, tmp_path):
+    inputs, opened, solved_inside = slurm_solver(monkeypatch, tmp_path)
+
+    flow(iterations=1, walkers=1, n_recovery_steps=2)
+
+    assert len(inputs) == 2 and opened == [] and solved_inside == [False, False]
+
+
+def test_an_allocation_refuses_retried_walkers_before_any_solve(flow, monkeypatch, tmp_path):
+    inputs, opened, _ = slurm_solver(monkeypatch, tmp_path)
+    monkeypatch.setattr(main.walker_sqd, "retries", 2, raising=False)
+    monkeypatch.setattr(main.walker_sqd, "name", "walker_sqd", raising=False)
+
+    with pytest.raises(AllocationConfigError, match="walker_sqd"):
+        flow(iterations=1, walkers=1, allocation=ALLOCATION)
+
+    assert inputs == [] and opened == []

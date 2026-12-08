@@ -1,0 +1,1106 @@
+"""The allocation lease against a Slurm stand-in: one holder job, solves as its steps, and the
+paths that cancel, lose or cannot confirm a job or a step."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import socket
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from prefect import flow, task
+from prefect.task_runners import ThreadPoolTaskRunner
+from qcsc_prefect_adapters.slurm.builder import SlurmJobRequest
+from qcsc_prefect_adapters.slurm.runtime import (
+    UNKNOWN,
+    JobInfo,
+    SubmitError,
+    SubmitResult,
+    is_terminal_state,
+)
+from qcsc_prefect_core.models.execution_profile import ExecutionProfile
+from qcsc_prefect_executor import from_blocks
+from qcsc_prefect_executor.allocation import (
+    AllocationBusyError,
+    AllocationConfigError,
+    AllocationError,
+    AllocationExpiringError,
+    AllocationLostError,
+    AllocationTimeoutError,
+    HPCAllocation,
+    LeaseState,
+    current_allocation,
+    require_no_retries,
+)
+from qcsc_prefect_executor.allocation import lease as lease_mod
+from qcsc_prefect_executor.allocation.slurm import SlurmLeaseBackend, decide_exit_status
+
+HPC = "hpc-roquo-gpu-sbd-uhf"
+EXE = "exec-sbd-uhf-roquo-gpu"
+
+
+class FakeSlurm:
+    """Jobs and steps of a Slurm stand-in, and how its commands answer."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.jobs: dict[str, dict] = {}
+        self.steps: dict[str, JobInfo] = {}
+        self.plans: list[dict] = []
+        self.next_id = 500
+        self.start_jobs = True
+        self.submit_fails = False  # sbatch fails, no job
+        self.submit_raises = False  # the job is accepted, but sbatch's answer is lost
+        self.submit_gate: threading.Event | None = None  # sbatch has not answered until set
+        self.register_before_gate = False  # the job exists while sbatch has not answered
+        self.scancel_ends_jobs = True
+        self.stop_file_ends_jobs = True
+        self.squeue_down = False
+        self.scontrol_down = False
+        self.submit_hangs = False  # sbatch does not answer within its timeout
+        self.delay = 0.0  # seconds every query and scancel takes
+        self.started: list[tuple[str, float, float | None]] = []  # command, start, timeout
+        self.submitted: dict = {}
+        self.launch_env: dict | None = None
+        self.time_limit = "01:00:00"
+        self.elapsed = "00:01:00"
+        self.memory = "400000M"
+
+    async def _slow(self, command: str, timeout: float | None) -> bool:
+        """Take ``delay`` seconds, or ``timeout`` if shorter; False if it timed out."""
+
+        self.started.append((command, time.monotonic(), timeout))
+        wait = self.delay if timeout is None else min(self.delay, timeout)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        return timeout is None or self.delay <= timeout
+
+    async def submit(self, script, cwd=None, env=None, options=(), timeout=None, **kwargs):
+        self.calls.append(("sbatch", Path(script).name))
+        self.submitted = {"env": env, "options": options, "timeout": timeout}
+        if self.submit_hangs:
+            await asyncio.sleep(timeout or 0)
+            raise SubmitError("sbatch failed") from RuntimeError(
+                f"Command timed out after {timeout} s: sbatch --parsable"
+            )
+        if self.submit_fails:
+            raise SubmitError("sbatch failed") from RuntimeError(
+                "Command failed: sbatch --parsable holder.slurm rc=1\nstderr:\nInvalid account"
+            )
+        jid = None
+        if self.register_before_gate:
+            jid = self._register(script, cwd)
+        if self.submit_gate is not None:
+            await asyncio.to_thread(self.submit_gate.wait, 10)
+        jid = jid or self._register(script, cwd)
+        if self.submit_raises:
+            raise SubmitError("sbatch: answer lost")
+        return SubmitResult(job_id=jid, raw_output=jid)
+
+    def _register(self, script, cwd) -> str:
+        name = re.search(r"--job-name=(\S+)", Path(script).read_text()).group(1)
+        jid = str(self.next_id)
+        self.next_id += 1
+        self.jobs[jid] = {"name": name, "state": "PENDING", "lease_dir": Path(cwd), "exit": "0:0"}
+        if self.start_jobs:
+            self.jobs[jid]["state"] = "RUNNING"
+            (Path(cwd) / "started").write_text(f"{jid} node1 0\n")
+        return jid
+
+    async def cancel(self, jid, *, timeout=None):
+        self.calls.append(("scancel", jid))
+        if not await self._slow("scancel", timeout):
+            raise RuntimeError("scancel timed out")
+        if "." in jid:
+            for name, info in list(self.steps.items()):
+                if info.job_id == jid and not info.terminal:
+                    self.steps[name] = JobInfo(job_id=jid, state="CANCELLED by 1", exit_code="0:15")
+            return
+        if self.scancel_ends_jobs and jid in self.jobs:
+            self.jobs[jid]["state"] = "CANCELLED by 1"
+            for name, info in list(self.steps.items()):
+                if info.job_id.startswith(f"{jid}.") and not info.terminal:
+                    self.steps[name] = JobInfo(job_id=info.job_id, state="CANCELLED by 1")
+
+    async def query_job(self, jid, *, timeout=None):
+        self.calls.append(("scontrol", jid))
+        if not await self._slow("scontrol", timeout):
+            return JobInfo(job_id=jid, state=UNKNOWN)
+        job = self.jobs.get(jid)
+        if self.scontrol_down or job is None:
+            return JobInfo(job_id=jid, state=UNKNOWN)
+        stopped = self.stop_file_ends_jobs and (job["lease_dir"] / "stop").exists()
+        if job["state"] == "RUNNING" and stopped:
+            job["state"] = "COMPLETED"
+        return JobInfo(
+            job_id=jid,
+            state=job["state"],
+            exit_code=job["exit"],
+            elapsed=self.elapsed,
+            time_limit=self.time_limit,
+            node_list="node1",
+            memory=self.memory,
+        )
+
+    async def query_step(self, jid, *, step_name, timeout=None):
+        return self.steps.get(step_name, JobInfo(job_id=jid, state=UNKNOWN))
+
+    async def find_jobs_by_name(self, name, *, timeout=None):
+        self.calls.append(("squeue", name))
+        if not await self._slow("squeue", timeout) or self.squeue_down:
+            return None
+        return [
+            j
+            for j, d in self.jobs.items()
+            if d["name"] == name and not is_terminal_state(d["state"])
+        ]
+
+    def launch(self):
+        async def start(cmd, stderr_path, env):
+            self.launch_env = env
+            return FakeStep(self, cmd, self.plans.pop(0) if self.plans else {})
+
+        return start
+
+    def count(self, command: str, arg: str | None = None) -> int:
+        return sum(1 for c, a in self.calls if c == command and (arg is None or a == arg))
+
+
+class FakeStep:
+    """srun of one step. The plan: rc, state, exit, seconds, hang, write_id (step.id),
+    survives_term (SIGTERM to srun does not end the step), no_accounting, job_ends."""
+
+    def __init__(self, slurm: FakeSlurm, cmd: list[str], plan: dict) -> None:
+        opts = dict(a.split("=", 1) for a in cmd if a.startswith("--") and "=" in a)
+        self.job, self.name, self.work = opts["--jobid"], opts["--job-name"], Path(opts["--chdir"])
+        self.slurm, self.plan = slurm, plan
+        self.returncode: int | None = None
+        self.cmd = cmd
+        n = sum(1 for s in slurm.steps.values() if s.job_id.startswith(f"{self.job}."))
+        self.step_id = f"{self.job}.{n}"
+        slurm.steps[self.name] = JobInfo(job_id=self.step_id, state="RUNNING")
+        if plan.get("write_id", True):
+            (self.work / "step.id").write_text(f"{self.step_id}\n")
+        self._done = asyncio.Event()
+        self._task = asyncio.ensure_future(self._run())
+
+    async def _run(self) -> None:
+        if self.plan.get("hang"):
+            return
+        await asyncio.sleep(self.plan.get("seconds", 0))
+        if self.plan.get("job_ends"):
+            self.slurm.jobs[self.job]["state"] = "TIMEOUT"
+        if not self.plan.get("no_accounting"):
+            self.slurm.steps[self.name] = JobInfo(
+                job_id=self.step_id,
+                state=self.plan.get("state", "COMPLETED"),
+                exit_code=self.plan.get("exit", "0:0"),
+            )
+        self.returncode = self.plan.get("rc", 0)
+        self._done.set()
+
+    async def wait(self) -> int:
+        await self._done.wait()
+        return self.returncode
+
+    def terminate(self) -> None:
+        if self.returncode is None:
+            self.returncode = -15
+            if not self.plan.get("survives_term"):
+                self.slurm.steps[self.name] = JobInfo(
+                    job_id=self.step_id, state="CANCELLED by 1", exit_code="0:15"
+                )
+            self._done.set()
+
+    kill = terminate
+
+
+def make_lease(tmp_path: Path, slurm: FakeSlurm, **kw) -> HPCAllocation:
+    backend = SlurmLeaseBackend(
+        runtime=slurm, poll_interval=0.01, query_timeout=1.0, launch=slurm.launch()
+    )
+    params = dict(
+        hpc_profile_block_name=HPC,
+        execution_profile_block_name=EXE,
+        work_dir=tmp_path / "leases",
+        walltime="01:00:00",
+        step_memory="300G",
+        acquire_timeout_s=2.0,
+        lease_ttl_s=1,
+        heartbeat_interval_s=0.1,
+        holder_poll_s=1,
+        accounting_timeout_s=0.5,
+        step_cancel_timeout_s=0.5,
+        cancel_budget_s=0.5,
+        release_timeout_s=0.5,
+        backend=backend,
+    )
+    params.update(kw)
+    return HPCAllocation(**params)
+
+
+def prepared(
+    tmp_path: Path, name: str = "job1", *, profile: dict | None = None, req: dict | None = None
+):
+    p = dict(
+        command_key="sbd",
+        num_nodes=1,
+        mpiprocs=1,
+        ompthreads=36,
+        walltime="00:20:00",
+        gpus_per_node=1,
+        launcher="srun",
+        mpi_options=["--mpi=pmix"],
+        modules=["cuda/13.2", "nvhpc/26.5"],
+        arguments=["--block", "10"],
+    )
+    p.update(profile or {})
+    r = dict(partition="roquo", executable="/opt/sbd/diag-gpu_uhf", account="acct")
+    r.update(req or {})
+    work = tmp_path / name
+    work.mkdir(parents=True, exist_ok=True)
+    return SimpleNamespace(
+        submission_target=SimpleNamespace(hpc_target="slurm", queue_name="roquo", project="acct"),
+        work_dir=work,
+        script_filename=None,
+        exec_profile=ExecutionProfile(**p),
+        req=SlurmJobRequest(**r),
+    )
+
+
+def record(lease: HPCAllocation) -> dict:
+    return json.loads((lease.lease_dir / "lease.json").read_text())
+
+
+def events(lease: HPCAllocation) -> list[str]:
+    return [e["event"] for e in record(lease)["events"]]
+
+
+def closings(lease: HPCAllocation) -> list[dict]:
+    """The 'closed' events of the record: why the job was ended, and what was cancelled."""
+
+    return [e for e in record(lease)["events"] if e["event"] == "closed"]
+
+
+@pytest.fixture(autouse=True)
+def artifacts(monkeypatch):
+    made = []
+
+    def fake_create_table_artifact(**kwargs):
+        made.append(kwargs)
+
+    monkeypatch.setattr("prefect.artifacts.create_table_artifact", fake_create_table_artifact)
+    return made
+
+
+# ---- the normal path ---------------------------------------------------------------------
+
+
+def test_two_solves_run_as_two_steps_of_one_holder_job(tmp_path, artifacts):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        first = asyncio.run(lease.run(prepared(tmp_path, "job1")))
+        second = asyncio.run(lease.run(prepared(tmp_path, "job2")))
+
+    assert slurm.count("sbatch") == 1
+    assert (first.job_id, first.exit_status, first.state) == ("500.0", 0, "COMPLETED")
+    assert (second.job_id, second.exit_status) == ("500.1", 0)
+    assert first.job_status["AllocationJobID"] == "500"
+    assert {"SrunSeconds", "AccountingWaitSeconds"} <= set(first.job_status)
+    # released by the stop file: the holder ended by itself, no scancel
+    assert slurm.count("scancel") == 0
+    assert (lease.lease_dir / "stop").exists()
+    assert lease.state is LeaseState.RELEASED
+    rec = record(lease)
+    assert rec["job_id"] == "500" and rec["state"] == "RELEASED" and rec["unconfirmed"] is None
+    assert rec["job_name"] == lease.job_name and "queue_wait_seconds" in rec
+    assert artifacts == []  # no Prefect run here: the record is lease.json
+
+
+def test_the_holder_takes_the_solver_resources_and_the_steps_take_its_environment(tmp_path):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+    p = prepared(
+        tmp_path,
+        profile={"pre_commands": ["unset OPENBLAS_CORETYPE"]},
+        req={"extra_directives": ("--reservation=r1",), "memory": "400000M"},
+    )
+
+    with lease:
+        asyncio.run(lease.run(p))
+
+    holder = (lease.lease_dir / "holder.slurm").read_text()
+    for line in (
+        "#SBATCH --partition=roquo",
+        "#SBATCH --account=acct",
+        "#SBATCH --mem=400000M",
+        "#SBATCH --nodes=1",
+        "#SBATCH --cpus-per-task=36",
+        "#SBATCH --gpus-per-node=1",
+        "#SBATCH --time=01:00:00",
+        "#SBATCH --reservation=r1",
+        "#SBATCH --export=NIL",
+        "#SBATCH --no-requeue",
+        f"#SBATCH --job-name={lease.job_name}",
+    ):
+        assert line in holder
+    assert "module load" not in holder and "OPENBLAS" not in holder
+    assert (
+        f'"${{QCSC_PREFECT_EXECUTABLE}}" {lease.lease_dir / "holder.sh"} {lease.lease_dir} 1 1'
+        in holder
+    )
+    step = (p.work_dir / "step.sh").read_text()
+    assert "module load cuda/13.2" in step and "unset OPENBLAS_CORETYPE" in step
+
+
+def test_the_heartbeat_advances_while_the_lease_is_open(tmp_path):
+    lease = make_lease(tmp_path, FakeSlurm())
+
+    with lease:
+        asyncio.run(lease.run(prepared(tmp_path)))
+        beat = int((lease.lease_dir / "heartbeat").read_text())
+        time.sleep(0.35)
+        assert int((lease.lease_dir / "heartbeat").read_text()) > beat
+
+
+# ---- which solves the lease takes ---------------------------------------------------------
+
+
+@pytest.fixture
+def dispatch(monkeypatch, tmp_path):
+    """run_job_from_blocks with the block loading replaced; one-job-per-solve calls recorded."""
+
+    per_solve = []
+
+    async def fake_prepare(**kwargs):
+        return prepared(tmp_path, req=kwargs.get("req_override") or {})
+
+    async def fake_run_slurm_job(**kwargs):
+        per_solve.append(kwargs)
+        return "one job per solve"
+
+    monkeypatch.setattr(from_blocks, "_prepare_job_from_blocks", fake_prepare)
+    monkeypatch.setattr(from_blocks, "run_slurm_job", fake_run_slurm_job)
+
+    def call(hpc=HPC, exe=EXE, **kwargs):
+        return asyncio.run(
+            from_blocks.run_job_from_blocks(
+                command_block_name="cmd-sbd",
+                execution_profile_block_name=exe,
+                hpc_profile_block_name=hpc,
+                work_dir=tmp_path / "job",
+                script_filename="sbd_solver.slurm",
+                **kwargs,
+            )
+        )
+
+    return call, per_solve
+
+
+def test_without_a_lease_every_solve_is_its_own_job(dispatch):
+    call, per_solve = dispatch
+
+    assert call() == "one job per solve"
+    assert len(per_solve) == 1
+
+
+def test_a_lease_leaves_other_block_pairs_alone(dispatch, tmp_path):
+    call, per_solve = dispatch
+    slurm = FakeSlurm()
+
+    with make_lease(tmp_path, slurm):
+        assert call(exe="exec-other") == "one job per solve"
+        assert call(hpc="hpc-other") == "one job per solve"
+
+    assert len(per_solve) == 2 and slurm.count("sbatch") == 0
+
+
+def test_a_lease_takes_the_solves_of_its_block_pair(dispatch, tmp_path):
+    call, per_solve = dispatch
+    slurm = FakeSlurm()
+
+    with make_lease(tmp_path, slurm):
+        result = call()
+
+    assert result.job_id == "500.0" and result.exit_status == 0
+    assert per_solve == [] and slurm.count("sbatch") == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"profile": {"gpus_per_node": 2}}, "gpus_per_node=2"),
+        ({"profile": {"num_nodes": 2}}, "num_nodes=2"),
+        ({"profile": {"mpiprocs": 2}}, "mpiprocs=2"),
+        ({"profile": {"launcher": "mpirun"}}, "launcher='mpirun'"),
+        ({"profile": {"mpi_options": ["--mpi=pmix", "--mem=10G"]}}, "mpi_options"),
+        ({"profile": {"walltime": "02:00:00"}}, "exceeds the lease"),
+        ({"req": {"qpu": "ibm_kingston"}}, "QPU"),
+        ({"req": {"extra_directives": ("--time=10",)}}, "directives"),
+        ({"overrides": {"gpus_per_node": 2}}, "overrides"),
+        ({"submit_env": {"QRMI": "1"}}, "submit_env"),
+    ],
+)
+def test_a_solve_of_the_pair_that_the_lease_cannot_take_is_an_error(tmp_path, change, message):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+    p = prepared(tmp_path, profile=change.get("profile"), req=change.get("req"))
+
+    with lease:
+        with pytest.raises(AllocationConfigError, match=re.escape(message)):
+            asyncio.run(
+                lease.run(
+                    p,
+                    execution_profile_overrides=change.get("overrides"),
+                    submit_env=change.get("submit_env"),
+                )
+            )
+
+    assert slurm.count("sbatch") == 0
+
+
+# ---- success of a step --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rc", "state", "exit_code", "status", "confirmed"),
+    [
+        (0, "COMPLETED", "0:0", 0, True),
+        (0, "COMPLETED", "2:0", 2, True),
+        (0, "COMPLETED", "0:9", 137, True),
+        (0, "FAILED", "3:0", 3, True),
+        (0, "CANCELLED by 1", "0:11", 139, True),
+        (0, "TIMEOUT", "0:0", 1, True),
+        (3, "FAILED", "3:0", 3, True),
+        (3, "COMPLETED", "0:0", 3, True),
+        (-9, "CANCELLED", "0:9", 137, True),
+        (0, "RUNNING", "", 255, False),
+        (0, UNKNOWN, "", 255, False),
+        (0, "COMPLETED", "", 255, False),
+        (0, "COMPLETED", "0", 255, False),
+        (0, "COMPLETED", "ok:0", 255, False),
+        (0, "COMPLETED", " 0:0 ", 0, True),
+        (3, "FAILED", "", 3, True),
+    ],
+)
+def test_exit_status_needs_srun_and_accounting_to_agree(rc, state, exit_code, status, confirmed):
+    info = JobInfo(job_id="1.0", state=state, exit_code=exit_code)
+
+    assert decide_exit_status(rc, info) == (status, confirmed)
+
+
+def test_a_completed_step_with_a_nonzero_exit_code_fails_and_the_lease_goes_on(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"exit": "2:0"}, {}]
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        failed = asyncio.run(lease.run(prepared(tmp_path, "job1")))
+        ok = asyncio.run(lease.run(prepared(tmp_path, "job2")))
+
+    assert (failed.exit_status, failed.job_status["SrunExitCode"]) == (2, 0)
+    assert ok.exit_status == 0
+
+
+def test_a_step_end_that_accounting_does_not_confirm_closes_the_job(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"no_accounting": True}]
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        result = asyncio.run(lease.run(prepared(tmp_path)))
+        assert result.exit_status == 255 and result.job_status["Confirmed"] is False
+        assert slurm.count("scancel", "500") == 1
+        assert lease.state is LeaseState.LOST
+        with pytest.raises(AllocationLostError):
+            asyncio.run(lease.run(prepared(tmp_path, "job2")))
+
+    closed = closings(lease)[0]
+    assert "not confirmed" in closed["reason"] and closed["cancelled"] == ["500"]
+
+
+# ---- cancels -----------------------------------------------------------------------------
+
+
+def test_a_solver_timeout_cancels_only_its_step(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"hang": True, "survives_term": True}, {}]
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        with pytest.raises(TimeoutError, match="timed out"):
+            asyncio.run(lease.run(prepared(tmp_path, "job1"), timeout_seconds=0.2))
+        assert slurm.count("scancel", "500.0") == 1 and slurm.count("scancel", "500") == 0
+        assert lease.state is LeaseState.RUNNING
+        assert asyncio.run(lease.run(prepared(tmp_path, "job2"))).exit_status == 0
+
+
+def test_a_solver_timeout_before_the_step_id_is_known_closes_the_job(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"hang": True, "survives_term": True, "write_id": False}]
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        with pytest.raises(TimeoutError, match="allocation was closed"):
+            asyncio.run(lease.run(prepared(tmp_path), timeout_seconds=0.2))
+        assert slurm.count("scancel", "500") == 1
+        assert lease.state is LeaseState.LOST
+        with pytest.raises(AllocationLostError):
+            asyncio.run(lease.run(prepared(tmp_path, "job2")))
+
+
+def test_a_cancelled_solve_cancels_its_step(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"hang": True, "survives_term": True}]
+    lease = make_lease(tmp_path, slurm)
+
+    async def solve_then_cancel():
+        solve = asyncio.create_task(lease.run(prepared(tmp_path)))
+        await asyncio.sleep(0.2)
+        solve.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await solve
+
+    with lease:
+        asyncio.run(solve_then_cancel())
+        assert slurm.count("scancel", "500.0") == 1
+        assert lease.state is LeaseState.RUNNING
+
+
+def test_a_failed_or_cancelled_flow_cancels_the_holder_at_once(tmp_path):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm, release_timeout_s=30.0)
+
+    started = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        with lease:
+            asyncio.run(lease.run(prepared(tmp_path)))
+            raise KeyboardInterrupt  # as Prefect stops a cancelled flow run
+
+    assert time.monotonic() - started < 5  # no wait for the stop file
+    assert slurm.count("scancel", "500") == 1
+    assert record(lease)["unconfirmed"] is None
+    closed = closings(lease)[-1]
+    assert closed["graceful"] is False and closed["cancelled"] == ["500"]
+
+
+def test_a_holder_end_that_is_not_confirmed_in_the_budget_is_recorded(tmp_path):
+    slurm = FakeSlurm()
+    slurm.scancel_ends_jobs = False  # the node does not answer: neither scancel
+    slurm.stop_file_ends_jobs = False  # nor the stop file ends the holder
+    lease = make_lease(tmp_path, slurm, cancel_budget_s=0.4)
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="flow failed"):
+        with lease:
+            asyncio.run(lease.run(prepared(tmp_path)))
+            raise RuntimeError("the flow failed")
+
+    assert time.monotonic() - started < 3
+    unconfirmed = record(lease)["unconfirmed"]
+    assert unconfirmed["job_ids"] == "500:RUNNING"
+    assert unconfirmed["job_name"] == lease.job_name
+
+
+# ---- sbatch answers -----------------------------------------------------------------------
+
+
+def test_a_lost_sbatch_answer_adopts_the_job_found_by_its_name(tmp_path):
+    slurm = FakeSlurm()
+    slurm.submit_raises = True
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        result = asyncio.run(lease.run(prepared(tmp_path)))
+
+    assert result.exit_status == 0 and lease.job_id == "500"
+    assert slurm.count("squeue", lease.job_name) == 1
+    assert "adopted after an sbatch error" in events(lease)
+
+
+def test_an_sbatch_failure_without_a_job_is_an_error(tmp_path):
+    slurm = FakeSlurm()
+    slurm.submit_fails = True
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        with pytest.raises(AllocationError, match="could not be submitted"):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    assert lease.state is LeaseState.FAILED
+    assert record(lease)["unconfirmed"] is None  # sbatch answered with an error: no job
+
+
+def test_an_sbatch_that_does_not_answer_records_the_job_name(tmp_path):
+    slurm = FakeSlurm()
+    slurm.submit_hangs = True
+    lease = make_lease(tmp_path, slurm, acquire_timeout_s=0.3)
+
+    started = time.monotonic()
+    with lease:
+        with pytest.raises(AllocationError, match="could not be submitted"):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    # the acquire deadline covers sbatch too
+    assert slurm.submitted["timeout"] <= 0.3 and time.monotonic() - started < 3
+    unconfirmed = record(lease)["unconfirmed"]
+    assert unconfirmed["job_name"] == lease.job_name and "did not answer" in unconfirmed["reason"]
+
+
+def test_an_sbatch_failure_that_squeue_cannot_check_is_recorded(tmp_path):
+    slurm = FakeSlurm()
+    slurm.submit_fails = True
+    slurm.squeue_down = True
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        with pytest.raises(AllocationError):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    assert "squeue could not be asked" in record(lease)["unconfirmed"]["reason"]
+
+
+def _solve_in_thread(lease, p, errors):
+    def target():
+        try:
+            asyncio.run(lease.run(p))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    return thread
+
+
+def _wait_for(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def test_a_flow_stopped_before_sbatch_answers_records_the_job_name(tmp_path):
+    slurm = FakeSlurm()
+    slurm.submit_gate = threading.Event()
+    lease = make_lease(tmp_path, slurm)
+    errors: list[BaseException] = []
+
+    with pytest.raises(KeyboardInterrupt):
+        with lease:
+            thread = _solve_in_thread(lease, prepared(tmp_path), errors)
+            _wait_for(lambda: slurm.count("sbatch") == 1)
+            raise KeyboardInterrupt
+
+    # No job id yet and no job of that name: the name is kept for a manual check.
+    unconfirmed = record(lease)["unconfirmed"]
+    assert unconfirmed["job_name"] == lease.job_name and unconfirmed["job_ids"] is None
+    # sbatch answers later: the job is cancelled at once.
+    slurm.submit_gate.set()
+    thread.join(10)
+    assert isinstance(errors[0], AllocationLostError)
+    assert slurm.count("scancel", "500") == 1
+    late = closings(lease)[-1]
+    assert late["reason"] == "sbatch answered after the flow ended" and late["cancelled"] == ["500"]
+
+
+def test_a_flow_stopped_while_sbatch_answers_cancels_the_job_found_by_name(tmp_path):
+    slurm = FakeSlurm()
+    slurm.submit_gate = threading.Event()
+    slurm.register_before_gate = True
+    lease = make_lease(tmp_path, slurm)
+    errors: list[BaseException] = []
+
+    with pytest.raises(KeyboardInterrupt):
+        with lease:
+            thread = _solve_in_thread(lease, prepared(tmp_path), errors)
+            _wait_for(lambda: "500" in slurm.jobs)
+            raise KeyboardInterrupt
+
+    assert slurm.count("squeue", lease.job_name) == 1
+    assert slurm.count("scancel", "500") == 1
+    assert record(lease)["unconfirmed"] is None
+    slurm.submit_gate.set()
+    thread.join(10)
+    assert isinstance(errors[0], AllocationLostError)
+
+
+# ---- the holder in the queue and in its time ----------------------------------------------
+
+
+def test_a_holder_that_does_not_start_in_time_is_cancelled(tmp_path):
+    slurm = FakeSlurm()
+    slurm.start_jobs = False
+    lease = make_lease(tmp_path, slurm, acquire_timeout_s=0.3)
+
+    with lease:
+        with pytest.raises(AllocationTimeoutError):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    assert slurm.count("scancel", "500") == 1
+    assert slurm.jobs["500"]["state"].startswith("CANCELLED")
+    assert lease.state is LeaseState.FAILED and slurm.steps == {}
+
+
+def test_too_little_time_left_starts_no_step(tmp_path):
+    slurm = FakeSlurm()
+    slurm.elapsed = "00:50:00"  # 10 min left, the solve may take 20 min
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        with pytest.raises(AllocationExpiringError, match="No step was started"):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    assert slurm.steps == {}
+
+
+def test_a_holder_that_ends_during_a_step_loses_the_allocation(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"job_ends": True, "state": "CANCELLED by 0", "exit": "0:15", "rc": 1}]
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        with pytest.raises(AllocationLostError, match="TIMEOUT"):
+            asyncio.run(lease.run(prepared(tmp_path)))
+        assert lease.state is LeaseState.LOST
+
+
+@pytest.mark.parametrize(
+    ("states", "elapsed", "message"),
+    [
+        # what ROQUO showed: the step ended by the time limit's SIGTERM before the job did
+        (["COMPLETING", "COMPLETING", "TIMEOUT"], "00:01:00", "ended (TIMEOUT)"),
+        (["RUNNING"], "01:00:00", "out of time"),  # no time left, the job not ended yet
+        (["COMPLETING"], "00:01:00", "is COMPLETING"),  # never ends within the wait
+    ],
+)
+def test_a_holder_running_out_during_a_step_loses_the_allocation(
+    tmp_path, states, elapsed, message
+):
+    slurm = FakeSlurm()
+    slurm.plans = [{"state": "CANCELLED by 0", "exit": "0:15", "rc": 143}]
+    lease = make_lease(tmp_path, slurm)
+    real_query = slurm.query_job
+    after_step = iter(states)
+
+    async def query_job(jid, *, timeout=None):
+        info = await real_query(jid, timeout=timeout)
+        if slurm.steps and all(s.terminal for s in slurm.steps.values()):
+            slurm.elapsed = elapsed
+            state = next(after_step, states[-1])
+            slurm.jobs[jid]["state"] = state
+            info = await real_query(jid, timeout=timeout)
+        return info
+
+    slurm.query_job = query_job
+    with lease:
+        with pytest.raises(AllocationLostError, match=re.escape(message)):
+            asyncio.run(lease.run(prepared(tmp_path)))
+        assert lease.state is LeaseState.LOST
+
+
+def test_a_failed_solver_in_a_running_holder_keeps_the_allocation(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"state": "FAILED", "exit": "3:0", "rc": 3}, {}]
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        failed = asyncio.run(lease.run(prepared(tmp_path, "job1")))
+        ok = asyncio.run(lease.run(prepared(tmp_path, "job2")))
+
+    assert (failed.exit_status, ok.exit_status) == (3, 0)
+
+
+def test_a_holder_whose_state_is_unknown_is_closed(tmp_path):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        asyncio.run(lease.run(prepared(tmp_path, "job1")))
+        slurm.scontrol_down = True
+        with pytest.raises(AllocationLostError, match="unknown"):
+            asyncio.run(lease.run(prepared(tmp_path, "job2")))
+        assert slurm.count("scancel", "500") == 1
+
+
+@pytest.mark.parametrize(
+    ("memory", "message"), [("100G", "exceeds the 100G"), ("", "did not report the memory")]
+)
+def test_a_holder_whose_memory_is_too_small_or_unknown_is_released(tmp_path, memory, message):
+    slurm = FakeSlurm()
+    slurm.memory = memory
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        with pytest.raises(AllocationConfigError, match=message):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    assert slurm.count("scancel", "500") == 1 and slurm.steps == {}
+    assert lease.state is LeaseState.FAILED
+
+
+# ---- one solve at a time, no retries ------------------------------------------------------
+
+
+def test_a_second_solve_while_one_runs_is_rejected(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"seconds": 0.5}]
+    lease = make_lease(tmp_path, slurm)
+
+    async def two_at_once():
+        first = asyncio.create_task(lease.run(prepared(tmp_path, "job1")))
+        await asyncio.sleep(0.1)
+        with pytest.raises(AllocationBusyError):
+            await lease.run(prepared(tmp_path, "job2"))
+        return await first
+
+    with lease:
+        assert asyncio.run(two_at_once()).exit_status == 0
+
+
+def test_tasks_or_flows_with_retries_are_rejected():
+    @task(retries=1)
+    def retried():
+        return None
+
+    @task
+    def plain():
+        return None
+
+    require_no_retries(plain)
+    with pytest.raises(AllocationConfigError, match="retries=1"):
+        require_no_retries(plain, retried)
+
+
+def test_a_solve_in_a_task_with_retries_is_rejected_before_sbatch(tmp_path, monkeypatch):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+    running_task = SimpleNamespace(task=SimpleNamespace(name="solve_eigenstate", retries=2))
+    monkeypatch.setattr("prefect.context.TaskRunContext.get", lambda: running_task)
+
+    with lease:
+        with pytest.raises(AllocationConfigError, match="solve_eigenstate"):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    assert slurm.count("sbatch") == 0
+
+
+def _can_bind_a_local_port() -> bool:
+    try:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(
+    not _can_bind_a_local_port(), reason="runs a flow, which needs a local port for Prefect's API"
+)
+def test_the_lease_reaches_tasks_in_worker_threads(tmp_path):
+    seen = {}
+
+    @task
+    def solve_in_a_thread():
+        async def look():
+            return current_allocation()
+
+        seen["in task"] = asyncio.run(look())
+
+    @flow(task_runner=ThreadPoolTaskRunner(max_workers=2))
+    def demo():
+        with make_lease(tmp_path, FakeSlurm()) as lease:
+            seen["opened"] = lease
+            solve_in_a_thread.submit().result()
+
+    demo()
+
+    assert seen["in task"] is seen["opened"]
+    assert current_allocation() is None
+
+
+def test_the_poll_interval_is_an_option(tmp_path):
+    lease = HPCAllocation(
+        hpc_profile_block_name=HPC,
+        execution_profile_block_name=EXE,
+        work_dir=tmp_path,
+        walltime="01:00:00",
+        step_memory="300G",
+        poll_interval_s=1.5,
+        holder_poll_s=2,
+    )
+
+    assert lease.backend.poll_interval == 1.5 and lease.holder_poll_s == 2
+
+
+def test_lease_arguments_are_checked(tmp_path):
+    with pytest.raises(AllocationConfigError, match="walltime"):
+        make_lease(tmp_path, FakeSlurm(), walltime="soon")
+    with pytest.raises(AllocationConfigError, match="step_memory"):
+        make_lease(tmp_path, FakeSlurm(), step_memory="lots")
+    assert lease_mod.WALLTIME_MARGIN_S == 60
+
+
+# ---- failures of the shared file system, ordering of the record, deadlines ----------------
+
+
+def _fail_lease_files(monkeypatch, lease, names=("lease.json", "stop")):
+    """From now on, writing these files of the lease raises OSError."""
+
+    write = lease_mod._write_text_atomic
+    touch = Path.touch
+
+    def failing_write(path, text):
+        if path.name in names:
+            raise OSError(28, "No space left on device")
+        return write(path, text)
+
+    def failing_touch(self, *args, **kwargs):
+        if self.parent == lease.lease_dir and self.name in names:
+            raise OSError(28, "No space left on device")
+        return touch(self, *args, **kwargs)
+
+    monkeypatch.setattr(lease_mod, "_write_text_atomic", failing_write)
+    monkeypatch.setattr(Path, "touch", failing_touch)
+
+
+def test_a_record_that_cannot_be_written_does_not_keep_a_failed_flow_from_cancelling(
+    tmp_path, monkeypatch
+):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+
+    with pytest.raises(RuntimeError, match="the flow failed"):
+        with lease:
+            asyncio.run(lease.run(prepared(tmp_path)))
+            _fail_lease_files(monkeypatch, lease)
+            raise RuntimeError("the flow failed")
+
+    assert slurm.count("scancel", "500") == 1
+    assert slurm.jobs["500"]["state"].startswith("CANCELLED")
+    assert lease._heartbeat_stop.is_set() and lease.state is LeaseState.RELEASED
+
+
+def test_a_release_without_a_stop_file_cancels_the_holder(tmp_path, monkeypatch):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        asyncio.run(lease.run(prepared(tmp_path)))
+        _fail_lease_files(monkeypatch, lease)
+
+    assert not (lease.lease_dir / "stop").exists()
+    assert slurm.count("scancel", "500") == 1
+    assert lease._heartbeat_stop.is_set() and lease.state is LeaseState.RELEASED
+
+
+def test_without_the_first_record_nothing_is_submitted(tmp_path, monkeypatch):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+    monkeypatch.setattr(
+        lease_mod, "_write_text_atomic", lambda path, text: (_ for _ in ()).throw(OSError(13, "x"))
+    )
+
+    with lease:
+        with pytest.raises(AllocationError, match="no job was submitted"):
+            asyncio.run(lease.run(prepared(tmp_path)))
+
+    assert slurm.count("sbatch") == 0
+
+
+def test_an_older_record_never_overwrites_a_newer_one(tmp_path, monkeypatch):
+    lease = make_lease(tmp_path, FakeSlurm())
+    lease.lease_dir.mkdir(parents=True)
+    lease._record = {"job_name": lease.job_name, "job_id": None, "events": [], "unconfirmed": None}
+    write = lease_mod._write_text_atomic
+    first_entered = threading.Event()
+    calls = []
+
+    def slow_first_write(path, text):
+        calls.append(json.loads(text)["revision"])
+        if len(calls) == 1:  # the older snapshot is slow to reach the file system
+            first_entered.set()
+            time.sleep(0.3)
+        write(path, text)
+
+    monkeypatch.setattr(lease_mod, "_write_text_atomic", slow_first_write)
+    older = threading.Thread(target=lease._event, args=("submitting",))
+    older.start()
+    first_entered.wait(5)
+    lease.job_id = "777"
+    lease._mark_unconfirmed("cancel requested; end not confirmed", "777:RUNNING")
+    older.join(5)
+
+    rec = record(lease)
+    assert rec["job_id"] == "777"
+    assert rec["unconfirmed"]["job_ids"] == "777:RUNNING"
+    assert calls == sorted(calls) and rec["revision"] == calls[-1]
+
+
+def test_the_cancel_budget_covers_every_slurm_command(tmp_path):
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm, cancel_budget_s=0.1)
+    with lease:
+        asyncio.run(lease.run(prepared(tmp_path)))
+        slurm.delay = 0.05  # every command now takes 50 ms
+        slurm.scancel_ends_jobs = False
+        slurm.stop_file_ends_jobs = False
+        slurm.started.clear()
+        started = time.monotonic()
+        asyncio.run(lease.close(failed=True))
+        took = time.monotonic() - started
+
+    assert took < 0.1 + 0.06  # one command may run past the budget by its own time at most
+    assert all(t0 - started < 0.1 for _, t0, _ in slurm.started)  # none starts after it
+    assert all(timeout <= 0.1 for _, _, timeout in slurm.started)
+    assert record(lease)["unconfirmed"]["job_ids"].startswith("500:")
+
+
+def test_login_side_slurm_variables_do_not_change_the_holder_or_the_steps(tmp_path, monkeypatch):
+    monkeypatch.setenv("SBATCH_JOB_NAME", "someone-else")
+    monkeypatch.setenv("SBATCH_EXPORT", "ALL")
+    monkeypatch.setenv("SLURM_MEM_PER_NODE", "1")
+    monkeypatch.setenv("SRUN_CPUS_PER_TASK", "4")
+    monkeypatch.setenv("SLURM_CONF", "/etc/slurm/slurm.conf")
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm)
+
+    with lease:
+        asyncio.run(lease.run(prepared(tmp_path)))
+
+    env, options = slurm.submitted["env"], slurm.submitted["options"]
+    assert env["SBATCH_JOB_NAME"] is None and env["SBATCH_EXPORT"] is None
+    assert "SLURM_CONF" not in env
+    assert f"--job-name={lease.job_name}" in options and "--export=NIL" in options
+    assert "--no-requeue" in options and "--time=01:00:00" in options
+    assert "SLURM_MEM_PER_NODE" not in slurm.launch_env
+    assert "SRUN_CPUS_PER_TASK" not in slurm.launch_env
+    assert slurm.launch_env["SLURM_CONF"] == "/etc/slurm/slurm.conf"
+
+
+def test_artifacts_are_made_only_in_a_prefect_run_and_never_hold_the_lease(
+    tmp_path, monkeypatch, artifacts
+):
+    monkeypatch.setattr(lease_mod, "_in_prefect_run", lambda: True)
+    slow = []
+
+    def slow_artifact(**kwargs):
+        slow.append(kwargs["key"])
+        time.sleep(1.0)
+
+    lease = make_lease(tmp_path, FakeSlurm(), artifact_timeout_s=0.1)
+    with lease:
+        asyncio.run(lease.run(prepared(tmp_path, "job1")))
+        monkeypatch.setattr("prefect.artifacts.create_table_artifact", slow_artifact)
+        started = time.monotonic()
+        asyncio.run(lease.run(prepared(tmp_path, "job2")))
+        assert time.monotonic() - started < 0.8
+
+    assert [a["key"] for a in artifacts] == ["hpc-job-metrics"]
+    assert slow == ["hpc-job-metrics", "hpc-allocation"]

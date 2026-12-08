@@ -1,0 +1,33 @@
+#!/bin/bash
+# Holder of a qcsc-prefect allocation: keeps the job's resources while the flow is alive. The
+# solver steps are launched into the job from the login node with `srun --jobid`.
+#
+# Exits 0 when <state dir>/stop exists, and 3 when <state dir>/heartbeat has not changed for
+# <ttl> seconds. The age is measured with this node's clock, so clock skew between the login
+# node and this node does not matter. When this script ends, Slurm ends the job and its steps.
+#
+#   holder.sh <state dir> <ttl s> <poll s>
+export PATH="${PATH:-/usr/bin:/bin}"   # sbatch --export=NIL passes no PATH
+state=$1 ttl=$2 poll=$3
+
+echo "${SLURM_JOB_ID:-?} $(hostname -s) $(date +%s)" > "$state/started.tmp" && mv -f "$state/started.tmp" "$state/started"
+echo "$(date '+%F %T') holder ${SLURM_JOB_ID:-?} on $(hostname -s): ttl ${ttl}s, poll ${poll}s"
+
+last=$(cat "$state/heartbeat" 2> /dev/null || echo none)
+since=$SECONDS
+while :; do
+    if [ -e "$state/stop" ]; then
+        echo "$(date '+%F %T') stop file: releasing the allocation"
+        exit 0
+    fi
+    cur=$(cat "$state/heartbeat" 2> /dev/null || echo none)
+    if [ "$cur" != "$last" ]; then
+        last=$cur
+        since=$SECONDS
+    fi
+    if [ $((SECONDS - since)) -gt "$ttl" ]; then
+        echo "$(date '+%F %T') heartbeat unchanged for ${ttl}s: releasing the allocation" >&2
+        exit 3
+    fi
+    sleep "$poll"
+done

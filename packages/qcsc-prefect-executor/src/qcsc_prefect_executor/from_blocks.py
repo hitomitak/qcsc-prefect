@@ -25,6 +25,7 @@ from qcsc_prefect_core.models.execution_profile import ExecutionProfile
 from qcsc_prefect_core.models.gpu_request import validate_gpu_request
 from qcsc_prefect_core.queue import QueueAwareSubmitGate, QueueProbe
 
+from qcsc_prefect_executor.allocation.lease import current_allocation
 from qcsc_prefect_executor.bulk.exceptions import (
     DuplicateJobKeyError,
     QueueFullError,
@@ -1673,6 +1674,22 @@ async def run_job_from_blocks(
     )
     if (slurm_qpu or submit_env) and prepared.submission_target.hpc_target != "slurm":
         raise ValueError("slurm_qpu and submit_env apply to hpc_target 'slurm' only.")
+
+    # Opt-in: inside `with hpc_allocation(...)`, solves of the lease's block pair run as steps
+    # of its holder job. A solve of that pair that the lease cannot take raises
+    # AllocationConfigError rather than falling back to one job per solve.
+    lease = current_allocation()
+    if lease is not None and lease.serves(
+        hpc_profile_block_name=hpc_profile_block_name,
+        execution_profile_block_name=execution_profile_block_name,
+    ):
+        return await lease.run(
+            prepared,
+            execution_profile_overrides=execution_profile_overrides,
+            submit_env=submit_env,
+            timeout_seconds=timeout_seconds,
+            metrics_artifact_key=metrics_artifact_key,
+        )
 
     if prepared.submission_target.hpc_target == "local":
         return await run_local_job(

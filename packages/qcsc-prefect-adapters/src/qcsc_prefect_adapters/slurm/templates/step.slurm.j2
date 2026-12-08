@@ -1,0 +1,54 @@
+#!/bin/bash
+# One solver step of a qcsc-prefect allocation. The login node starts it with
+# `srun --jobid=<holder> --export=NONE`, so the environment is built here, on the node.
+
+# The step id, for a cancel of this step alone.
+if [ "${SLURM_PROCID:-0}" = 0 ]; then
+  printf '%s.%s\n' "${SLURM_JOB_ID:-}" "${SLURM_STEP_ID:-}" > {{ step_id_file }}.tmp && mv -f {{ step_id_file }}.tmp {{ step_id_file }}
+fi
+
+export PATH="${PATH:-/usr/local/bin:/usr/bin:/bin}"
+# --export=NONE also drops HOME, USER and LOGNAME; HPC-X's Open MPI does not start without HOME.
+if [ -z "${HOME:-}" ]; then
+  HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+  [ -n "${HOME}" ] || HOME="$(eval echo "~$(id -un)")"
+  export HOME
+fi
+export USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}"
+# The module command and MODULEPATH come from the login-shell profile.
+if ! type module >/dev/null 2>&1 && [ -r /etc/profile ]; then
+  . /etc/profile >/dev/null 2>&1
+fi
+{%- for module in modules %}
+module load {{ module }}
+{%- endfor %}
+{%- for line in pre_commands %}
+{{ line }}
+{%- endfor %}
+{%- for k, v in environments.items() %}
+export {{ k }}="{{ v }}"
+{%- endfor %}
+
+cd {{ work_dir }}
+
+QCSC_PREFECT_EXECUTABLE="{{ executable }}"
+if [ -z "${QCSC_PREFECT_EXECUTABLE}" ]; then
+  echo "QCSC Prefect preflight failed: executable path is empty." >&2
+  exit 127
+fi
+case "${QCSC_PREFECT_EXECUTABLE}" in
+  */*)
+    if [ ! -x "${QCSC_PREFECT_EXECUTABLE}" ]; then
+      echo "QCSC Prefect preflight failed: executable '${QCSC_PREFECT_EXECUTABLE}' does not exist or is not executable on this HPC node." >&2
+      exit 127
+    fi
+    ;;
+  *)
+    if ! command -v "${QCSC_PREFECT_EXECUTABLE}" >/dev/null 2>&1; then
+      echo "QCSC Prefect preflight failed: executable '${QCSC_PREFECT_EXECUTABLE}' was not found on PATH on this HPC node." >&2
+      exit 127
+    fi
+    ;;
+esac
+
+exec "${QCSC_PREFECT_EXECUTABLE}" "$@"

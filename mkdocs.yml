@@ -87,6 +87,7 @@ nav:
       - Queue-Aware Bulk HPC Jobs: howto/howto_use_bulk_hpc_jobs.md
       - QRMI Sampler: howto/howto_qrmi_slurm_sampler.md
       - One-GPU Job on ROQUO: howto/howto_run_gpu_job_on_roquo.md
+      - Solves in One Slurm Allocation: howto/howto_run_solvers_in_one_allocation_slurm.md
       - Quantum Sources: howto/howto_use_quantum_source.md
   - Reference:
       - PyPI Release Guide: release.md
