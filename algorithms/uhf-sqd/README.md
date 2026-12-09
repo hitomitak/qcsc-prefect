@@ -43,7 +43,10 @@ Slurm, ROQUO GPUs and an IBM Quantum QPU, is in
 [Reproduce the [2Fe-2S] UHF-SQD Recovery from a Public Sample Pool](../../docs/tutorials/run_uhf_sqd_fe2s2_recovery.md)
 re-diagonalizes the paper's public `ibm_fez` pool on CPUs, with checkpoints: the first of the
 source's two examples, tracked in [#91](https://github.com/qiskit-community/qcsc-prefect/issues/91).
-The other, the [4Fe-4S] HCI example, depends on features that are not supported yet.
+[Reproduce the [4Fe-4S] UHF-SQD Recovery from a Public Sample Pool](../../docs/tutorials/run_uhf_sqd_fe4s4_recovery.md)
+runs the same example on the paper's `ibm_kingston` pool, on the four GPUs of a ROQUO node or
+on CPUs. The other, the [4Fe-4S] HCI example, is a set of scripts rather than a workflow; it is
+not ported, and the [4Fe-4S] tutorial links to it.
 
 1. **Install** this directory and its local dependencies, for example
    `uv pip install -e algorithms/uhf-sqd`.
