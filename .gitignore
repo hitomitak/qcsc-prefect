@@ -228,4 +228,3 @@ packages/qcsc-prefect-fulqrum/native/external/
 
 # Copied SQD block configs: user and site paths
 algorithms/sqd/sqd_blocks.toml
-algorithms/sqd/sqd_fulqrum_blocks.slurm.toml
