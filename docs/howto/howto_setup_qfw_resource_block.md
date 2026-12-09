@@ -31,7 +31,7 @@ The block is part of the `qcsc-prefect-qiskit` package:
 /path/to/qcsc-prefect/packages/qcsc-prefect-qiskit/src/qcsc_prefect/integrations/qiskit/sources/qfw_resource.py
 ```
 
-The former import path `sbd.qfw_resource.QFwResource` still works and gives the same
+The former import path `sqd_de.qfw_resource.QFwResource` still works and gives the same
 class, so saved `qfwresource` blocks keep loading.
 
 Register the block type with Prefect:
@@ -82,7 +82,7 @@ Create the `qfw-runner` block instance by specifying the QFw device ID and the d
 From the `qcsc-prefect` repository root, run:
 
 ```bash
-python algorithms/closed_loop/sqd_de/create_qfw_block.py \
+python algorithms/sqd_de/create_qfw_block.py \
   --device-id <device-id> \
   --device-access-config <path-to-device-access.yaml>
 ```
@@ -90,7 +90,7 @@ python algorithms/closed_loop/sqd_de/create_qfw_block.py \
 For example:
 
 ```bash
-python algorithms/closed_loop/sqd_de/create_qfw_block.py \
+python algorithms/sqd_de/create_qfw_block.py \
   --device-id ibm_fez \
   --device-access-config /workspace/qfw-container-base/device-access.yaml
 ```
@@ -106,7 +106,7 @@ If `--device-access-config` is omitted, the script uses the following default pa
 For example, when using the default configuration path:
 
 ```bash
-python algorithms/closed_loop/sqd_de/create_qfw_block.py \
+python algorithms/sqd_de/create_qfw_block.py \
   --device-id ibm_fez
 ```
 

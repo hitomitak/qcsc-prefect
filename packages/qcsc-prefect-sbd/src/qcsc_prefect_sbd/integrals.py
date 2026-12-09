@@ -45,10 +45,9 @@ def write_sbd_uhf_fcidump(
 ) -> None:
     """Write an interleaved-spin-orbital FCIDUMP for the SBD ``-D_UHF`` build.
 
-    Ported unchanged from ``_write_uhf_fcidump`` of the UHF-SQD source
-    (kunalroy332/qcsc-prefect@3968e585f7ca8137c127e5ee9f4fb383322d3d0d,
-    ``algorithms/sbd/sbd/solver_job.py``), except that the first header line also declares
-    ``QCSC_INTEGRALS=SBD_UHF_INTERLEAVED``. The integral records are identical.
+    Ported unchanged from ``_write_uhf_fcidump`` of the UHF-SQD source, except that the
+    first header line also declares ``QCSC_INTEGRALS=SBD_UHF_INTERLEAVED``. The integral records
+    are identical.
 
     The ``_UHF`` ``SetupIntegrals`` parser does NOT use PySCF's four-block MOLPRO UHF format.
     It indexes integrals by spin-orbital with alpha = even 0-based index (``2*p``) and beta =
