@@ -215,6 +215,11 @@ reaches the same energies as an uninterrupted one.
     `carryover_ratio`, `carryover_type`) and its extra driver arguments (`user_args`).
 
   Where the solves run (CPU or GPU, grid, executable, block names) may change.
+- **Values from UCCSD.** The initial occupancies and the LUCJ parameters come from UCCSD on
+  the reference, which a multithreaded BLAS does not reproduce bit for bit from one run to the
+  next (by about 1e-11 on a ROQUO login node). They are compared to 1e-6
+  (`uhf_sqd.checkpoint.APPROX_ATOL`), and the log names any difference within it. Checkpoints
+  written before this change hold digests of these values, which are compared exactly.
 - **Steps.** A larger `n_recovery_steps` continues a finished run; a smaller one than the steps
   already completed is refused.
 - **Samples.** The file names the pool its samples are in: the pool a device run saved, or the

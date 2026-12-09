@@ -414,6 +414,70 @@ def test_a_checkpoint_of_other_initial_occupancies_is_refused(storage, monkeypat
         saved_run(monkeypatch, [pool], n_steps=2, checkpoint_dir=ckpt, ep=other)
 
 
+def _occupancy_shifted_by(delta):
+    props = fake_props()
+    props.initial_occupancy = tuple(o + delta for o in props.initial_occupancy)
+    return props
+
+
+def test_initial_occupancies_within_the_tolerance_resume(storage, monkeypatch):
+    # UCCSD on a multithreaded BLAS gives the initial occupancies to about 1e-11 from run to run.
+    pool = _public_pool(storage)
+    _, _, telemetry, solver, _ = saved_run(monkeypatch, [pool], n_steps=2)
+    ckpt = str(storage / "ckpt")
+    _, _, _, first, _ = saved_run(monkeypatch, [pool], n_steps=1, checkpoint_dir=ckpt)
+    _, _, telemetry2, more, logger = saved_run(
+        monkeypatch, [pool], n_steps=2, checkpoint_dir=ckpt, ep=_occupancy_shifted_by(2e-11)
+    )
+    assert first.calls + more.calls == solver.calls
+    assert telemetry2["recovery_trace"] == telemetry["recovery_trace"]
+    assert any("initial.occupancy differs" in m % a for m, a in logger.infos)
+
+
+def test_initial_occupancies_beyond_the_tolerance_are_refused(storage, monkeypatch):
+    pool = _public_pool(storage)
+    ckpt = str(storage / "ckpt")
+    saved_run(monkeypatch, [pool], n_steps=1, checkpoint_dir=ckpt)
+    shifted = _occupancy_shifted_by(2 * checkpoint.APPROX_ATOL)
+    with pytest.raises(ValueError, match=r"belongs to another run \(initial differ"):
+        saved_run(monkeypatch, [pool], n_steps=2, checkpoint_dir=ckpt, ep=shifted)
+
+
+def _to_digest_key(path):
+    """Rewrite a checkpoint's key as written before the UCCSD values were kept: digests only."""
+    with np.load(path, allow_pickle=False) as ck:
+        arrays = {name: ck[name] for name in ck.files}
+    key = checkpoint._json(arrays["resume_key"])
+    key["initial"]["occupancy_sha256"] = checkpoint._occupancy_sha256(
+        key["initial"].pop("occupancy")
+    )
+    if "ucj_parameter" in key["sampling"]:
+        key["sampling"]["ucj_parameter_sha256"] = checkpoint._ucj_parameter_sha256(
+            key["sampling"].pop("ucj_parameter")
+        )
+    arrays["resume_key"] = checkpoint._text(key)
+    np.savez(path, **arrays)
+
+
+def test_a_checkpoint_with_digests_only_resumes_with_equal_values(storage, monkeypatch):
+    pool = _public_pool(storage)
+    ckpt = storage / "ckpt"
+    saved_run(monkeypatch, [pool], n_steps=1, checkpoint_dir=str(ckpt))
+    _to_digest_key(checkpoint.checkpoint_path(ckpt, 0, 0))
+    _, _, telemetry, _, _ = saved_run(monkeypatch, [pool], n_steps=2, checkpoint_dir=str(ckpt))
+    assert telemetry["resumed_from_checkpoint"] and len(telemetry["recovery_trace"]) == 2
+
+
+def test_a_checkpoint_with_digests_only_compares_them_exactly(storage, monkeypatch):
+    pool = _public_pool(storage)
+    ckpt = storage / "ckpt"
+    saved_run(monkeypatch, [pool], n_steps=1, checkpoint_dir=str(ckpt))
+    _to_digest_key(checkpoint.checkpoint_path(ckpt, 0, 0))
+    shifted = _occupancy_shifted_by(2e-11)
+    with pytest.raises(ValueError, match=r"belongs to another run \(initial differ"):
+        saved_run(monkeypatch, [pool], n_steps=2, checkpoint_dir=str(ckpt), ep=shifted)
+
+
 def test_a_checkpoint_of_other_extra_solver_arguments_is_refused(storage, monkeypatch):
     # user_args are appended to the driver's command line and can override block or tolerance.
     pool = _public_pool(storage)
@@ -461,6 +525,23 @@ def test_a_device_checkpoint_of_other_lucj_parameters_is_refused(storage, monkey
             sampler_params=sqd.SamplerParameters(shots=400),
             checkpoint_dir=ckpt,
         )
+    assert other.circuits == []
+
+
+@pytest.mark.parametrize("delta, resumes", [(2e-11, True), (1e-5, False)])
+def test_device_lucj_parameters_are_compared_to_the_tolerance(storage, monkeypatch, delta, resumes):
+    ckpt = str(storage / "ckpt")
+    device_run(monkeypatch, n_steps=1, checkpoint_dir=ckpt)
+    other = DeviceSource(*device_samples(seed=5))
+    logger = prepare_walker(monkeypatch, solver=InputSolver(), source=other)
+    shifted = np.zeros(3) + delta
+    if resumes:
+        _, telemetry = run_walker(n_steps=2, checkpoint_dir=ckpt, ucj_parameter=shifted)
+        assert len(telemetry["recovery_trace"]) == 2
+        assert any("sampling.ucj_parameter differs" in m % a for m, a in logger.infos)
+    else:
+        with pytest.raises(ValueError, match=r"belongs to another run \(sampling differ"):
+            run_walker(n_steps=2, checkpoint_dir=ckpt, ucj_parameter=shifted)
     assert other.circuits == []
 
 

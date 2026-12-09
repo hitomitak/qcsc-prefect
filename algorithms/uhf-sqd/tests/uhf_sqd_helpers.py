@@ -102,9 +102,10 @@ def fake_props(norb=NORB, nelec=(NA, NB)):
 class Logger:
     def __init__(self):
         self.warnings = []
+        self.infos = []
 
-    def info(self, *args, **kwargs):
-        pass
+    def info(self, message="", *args, **kwargs):
+        self.infos.append((message, args))
 
     debug = exception = info
 
@@ -148,11 +149,12 @@ def run_walker(
     saved_samples=(),
     allow_pool_mismatch=False,
     checkpoint_dir=None,
+    ucj_parameter=None,
 ):
     return sqd.walker_sqd.fn(
         trial_index=0,
         walker_index=0,
-        ucj_parameter=np.zeros(3),
+        ucj_parameter=np.zeros(3) if ucj_parameter is None else ucj_parameter,
         circuit_params=CircuitParameters(use_reset_mitigation=use_reset_mitigation),
         elec_props=ep or fake_props(),
         aa_indices=[],
