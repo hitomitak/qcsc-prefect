@@ -8,7 +8,8 @@ Before starting, make sure:
 
 - For `quantum_source = "real-device"`, you have IBM Quantum credentials for QRMI. See the
   [QRMI Sampler guide](../../docs/howto/howto_qrmi_slurm_sampler.md).
-- You have completed [How to Set Up the MDX Workflow Server for QCSC Execution](../../docs/howto/howto_setup_mdx_server.md).
+- You have completed [How to Set Up Python Environment on the MDX Workflow Server](../../docs/howto/howto_setup_python_env.md)
+  and [How to Connect to Prefect Web Portal from MDX](../../docs/howto/howto_connect_to_prefect_on_mdx.md).
 - You have built the DICE executable under `packages/qcsc-prefect-dice/native` and know its absolute path.
 
 From the repository root, install the local qcsc-prefect packages and the SKQD workflow:
@@ -22,7 +23,7 @@ uv pip install --no-deps \
   -e packages/qcsc-prefect-blocks \
   -e packages/qcsc-prefect-executor \
   -e packages/qcsc-prefect-dice \
-  -e packages/qcsc-prefect-qiskit
+  -e packages/qcsc-prefect-qiskit \
   -e packages/qcsc-prefect-sbd
 uv pip install -e algorithms/skqd
 ```

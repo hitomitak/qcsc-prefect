@@ -428,11 +428,11 @@ libraries. If NCCL is elsewhere, set `NCCL_INCLUDE` and `NCCL_LIB` to `nccl.h` a
 for the defines and for running the native tests on two GPUs.
 
 **Create the blocks** from
-[uhf_sqd_blocks.roquo-multigpu.example.toml](https://github.com/qiskit-community/qcsc-prefect/blob/main/algorithms/closed_loop/uhf-sqd/uhf_sqd_blocks.roquo-multigpu.example.toml),
+[uhf_sqd_blocks.roquo-multigpu.example.toml](https://github.com/qiskit-community/qcsc-prefect/blob/main/algorithms/uhf-sqd/uhf_sqd_blocks.roquo-multigpu.example.toml),
 with `project`, `root_dir` and `sbd_executable` set as in Step 7:
 
 ```bash
-cp algorithms/closed_loop/uhf-sqd/uhf_sqd_blocks.roquo-multigpu.example.toml uhf_sqd_roquo_multigpu.toml
+cp algorithms/uhf-sqd/uhf_sqd_blocks.roquo-multigpu.example.toml uhf_sqd_roquo_multigpu.toml
 uhf-sqd-create-blocks uhf_sqd_roquo_multigpu.toml
 ```
 
@@ -454,7 +454,7 @@ GPUs). So do not add `--gpu-bind`. For a whole node, set `gpus_per_node = 4`, `m
 
 ```python
 energy = uhf_sqd_de(parameters=FlowParameters(
-    fcidump="/path/to/qcsc-prefect/algorithms/closed_loop/uhf-sqd/data/fcidump_NH2_STO3G.txt",
+    fcidump="/path/to/qcsc-prefect/algorithms/uhf-sqd/data/fcidump_NH2_STO3G.txt",
     solver_block_ref="sbd_solver_job/sbd-uhf-solver-roquo-multigpu",
 ))
 ```
@@ -581,7 +581,7 @@ from uhf_sqd.flow_params import FlowParameters
 from uhf_sqd.main import uhf_sqd_de
 
 energy = uhf_sqd_de(parameters=FlowParameters(
-    fcidump="/path/to/qcsc-prefect/algorithms/closed_loop/uhf-sqd/data/fcidump_NH2_STO3G.txt",
+    fcidump="/path/to/qcsc-prefect/algorithms/uhf-sqd/data/fcidump_NH2_STO3G.txt",
     quantum_source="uhf-sqd-qpu",
     solver_block_ref="sbd_solver_job/sbd-uhf-solver-roquo-gpu",
     sampler={"shots": 1000},

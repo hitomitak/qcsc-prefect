@@ -306,16 +306,31 @@ Slurm smoke test above.
 
 ---
 
-## Future improvement
+## Optional: run the real Slurm integration tests
 
-The current repository does not yet have a real Slurm integration test file
-equivalent to:
+These tests submit real jobs with `sbatch`, and no Prefect server is needed.
+They are skipped unless `SLURM_INTEGRATION=1` is set:
 
-- `packages/qcsc-prefect-executor/tests/test_run_miyabi_job_miyabi_integration.py`
-- `packages/qcsc-prefect-executor/tests/test_run_fugaku_job_fugaku_integration.py`
+| Test | Needs |
+|---|---|
+| `packages/qcsc-prefect-fulqrum/tests/test_fulqrum_slurm_integration.py` | `qcsc-prefect-fulqrum` and its native solver |
+| `packages/qcsc-prefect-sbd/tests/test_sbd_slurm_integration.py` | `qcsc-prefect-sbd` and its native driver |
+| `algorithms/sqd/tests/test_sqd_fulqrum_slurm_integration.py` | the SQD workflow (`algorithms/sqd`) |
+| `algorithms/sqd/tests/test_sqd_fulqrum_qrmi_slurm_integration.py` | the SQD workflow; QRMI is replaced by fakes |
 
-If you want repeatable CI-style testing later, the next step is to add:
+Run them from the repository root inside the controller, for example:
 
-- `packages/qcsc-prefect-executor/tests/test_run_slurm_job_slurm_integration.py`
+```bash
+cd /data/qcsc-prefect
+. .venv/bin/activate
+# Use the partition name reported by `sinfo`.
+SLURM_INTEGRATION=1 FULQRUM_SLURM_PARTITION=normal python -m pytest \
+  packages/qcsc-prefect-fulqrum/tests/test_fulqrum_slurm_integration.py
+```
 
-and run it inside the `slurmctld` container or a dedicated Slurm-enabled test environment.
+The docstring at the top of each test lists its environment variables: job root,
+executable path, partition and timeout. The job root must be shared with the compute
+nodes; the defaults under `/data` are.
+
+There is no Slurm counterpart yet to the executor's Miyabi and Fugaku integration tests
+(`test_run_miyabi_job_miyabi_integration.py`, `test_run_fugaku_job_fugaku_integration.py`).
