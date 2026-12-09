@@ -6,16 +6,14 @@ device and no GPU: the flow reads the saved pool instead of sampling, builds the
 UHF (BS-UHF) reference, and runs the configuration recovery with K-batch subsampling.
 
 It is the first of the two source examples tracked in
-[#91](https://github.com/qiskit-community/qcsc-prefect/issues/91), ported from
-`examples/sbd_uhf_recover_any_molecule` of
-[kunalroy332/qcsc-prefect](https://github.com/kunalroy332/qcsc-prefect) `main` at
-`149c564f44da7a3d00328bec25934d57698049b5`.
+[#91](https://github.com/qiskit-community/qcsc-prefect/issues/91), ported from the UHF-SQD
+source's `sbd_uhf_recover_any_molecule` example.
 
 > **Credits.** The saved-pool recovery, its checkpoints, this example, its run settings and the
-> expected values are the work of kunalroy332 in kunalroy332/qcsc-prefect, with contributions by
+> expected values are the work of kunalroy332, with contributions by
 > Boseong Kim; the FCIDUMP and the sample pools are the paper's Zenodo deposit. This repository
 > ports them into `uhf-sqd`; "Differences from the source" in the
-> [README](https://github.com/qiskit-community/qcsc-prefect/blob/main/algorithms/closed_loop/uhf-sqd/README.md)
+> [README](https://github.com/qiskit-community/qcsc-prefect/blob/main/algorithms/uhf-sqd/README.md)
 > lists what the port changed.
 
 > **Status (checked on 2026-12-01)**
@@ -72,8 +70,8 @@ tutorial does not download, so check only these four:
 | `fe2s2_ibmfez_uhf_pool_500k.npz` | 641168 | `e1c0318166f912992b4ef0413197631a77cf10457d588e9ec1cf99b88d733736` |
 | `fe2s2_ibmfez_uhf_pool_100k.npz` | 127240 | `ec98117088004be1594cf8d9332f543d6316af59e0387c688deabfd1db058e04` |
 
-> **Use the Zenodo FCIDUMP.** The source repository also has
-> `algorithms/sbd/data/fe2s2_40q.fcidump` (SHA-256 `bd6ef317...`). It is the same 20-orbital,
+> **Use the Zenodo FCIDUMP.** The source also has a
+> `fe2s2_40q.fcidump` (SHA-256 `bd6ef317...`). It is the same 20-orbital,
 > 30-electron Hamiltonian in another orbital order: its stability-only UHF energy is the same,
 > -116.205816 Ha, but the fragment map below then gives a different BS-UHF state (-116.367533
 > Ha, <S^2> = 4.387). The fragment map and the pools belong to the Zenodo file.
@@ -246,9 +244,7 @@ kept 130,964, about a quarter) and very few to land in the (15, 15) sector befor
 
 **Compared with the source's device runs.** With the source's defaults, its sampling is the
 procedure above: dynamical decoupling, twirling and the error-aware layout are off, and all
-shots go in one job. These options are not ported yet
-([UHF_SQD_DEFERRED_FEATURES.md](https://github.com/qiskit-community/qcsc-prefect/blob/main/algorithms/closed_loop/uhf-sqd/UHF_SQD_DEFERRED_FEATURES.md),
-sections 9 to 11); the authors' production configuration turned some of them on. The SABRE
+shots go in one job. These options are not ported yet; the authors' production configuration turned some of them on. The SABRE
 layout is searched for each circuit here and once per flow run in the source, which gives the
 same layout for the same circuit. Splitting a large number of shots over several jobs
 (`n_shot_batches`) is not ported either, so one job carries all the shots of a walker.

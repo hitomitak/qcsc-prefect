@@ -36,9 +36,9 @@ entrypoint for Slurm, or inside the sampling task for IQP. The HPC executor is
 imported when a Slurm sampling task runs, keeping it optional for native Qiskit
 users. The Bell circuit examples in `examples/qrmi_slurm_bell` and
 `examples/qrmi_iqp_bell` use the default compiler and only the public sampler API.
-The SQD workflow in `algorithms/open_loop/sqd` is a full application of both hooks:
+The SQD workflow in `algorithms/sqd` is a full application of both hooks:
 an ffsim `prepare` step on the workflow host and an importable `transpiler` (see its
-[README](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/open_loop/sqd)).
+[README](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/sqd)).
 
 ## Installation and cluster configuration
 

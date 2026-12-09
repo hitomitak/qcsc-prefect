@@ -1,68 +1,104 @@
-# QCSC Prefect
+<h1 align="center">
+  <img src="docs/images/logo/logo-horizontal.svg" alt="QCSC Prefect" width="480">
+</h1>
 
-This repository provides a modular workspace for portable HPC workflow orchestration with Prefect.
-It is designed so the same workflow code can run across multiple HPC systems by switching profile blocks.
+QCSC Prefect lets quantum-centric supercomputing (QCSC) workflows run quantum circuits and HPC
+applications as Prefect tasks. A workflow calls an HPC solver like a Python function, and the
+same code runs on Miyabi, Fugaku, Slurm clusters or a local machine.
 
-The workspace is organized into core packages, optional integrations, and a PyPI meta-package:
+## Why QCSC Prefect
 
-```
-qcsc-prefect/
-├── docs
-│   └── concept.md
-├── examples
-│   ├── fugaku_prefect_hello_demo
-│   ├── prefect_bitcount_demo
-│   └── miyabi_prefect_hello_demo
-├── packages
-│   ├── qcsc-prefect
-│   ├── qcsc-prefect-core
-│   ├── qcsc-prefect-blocks
-│   ├── qcsc-prefect-adapters
-│   ├── qcsc-prefect-executor
-│   ├── qcsc-prefect-qiskit
-│   ├── qcsc-prefect-dice
-│   ├── qcsc-prefect-fulqrum
-│   └── qcsc-prefect-sbd
-├── pyproject.toml
-└── .pre-commit-config.yaml
-```
+[Prefect](https://www.prefect.io/) is an open-source workflow orchestration framework for
+Python. A workflow is a Python function made of tasks; Prefect runs it, retries failed tasks,
+caches their results and shows every run in a web UI.
 
-## Repository Structure
+A QCSC workflow combines quantum circuits with HPC applications. QCSC Prefect lets the
+workflow use those HPC applications without HPC knowledge:
 
-- `packages/qcsc-prefect/`
-  Meta-package for installing the core QCSC Prefect packages from PyPI.
-- `packages/qcsc-prefect-core/`
-  Common execution model definitions (for example `ExecutionProfile`) shared by all targets.
-- `packages/qcsc-prefect-blocks/`
-  Prefect Block schemas for command, execution profile, and HPC profile layers.
-- `packages/qcsc-prefect-adapters/`
-  Local process runtime plus target-specific scheduler script builders and adapters.
-- `packages/qcsc-prefect-executor/`
-  High-level execution entrypoints that resolve blocks, derive scheduler routing,
-  and dispatch to target runtimes.
-- `packages/qcsc-prefect-qiskit/`
-  Optional native Qiskit Runtime integration utilities.
-- `packages/qcsc-prefect-dice/`
-  Optional DICE SHCI solver integration.
-- `packages/qcsc-prefect-fulqrum/`
-  Optional fulqrum subspace eigensolver integration, a drop-in alternative to DICE for SQD.
-- `packages/qcsc-prefect-sbd/`
-  Optional SBD Davidson solver integration (`SBDSolverJob`).
-- `algorithms/`
-  Reference QCSC workflows. Each one has its own `pyproject.toml` and README and is
-  installed on its own.
-  - `open_loop/sqd`: sample once, then diagonalize (fulqrum by default, DICE or SBD).
-  - `open_loop/skqd`: sample once, then diagonalize (DICE or SBD).
-  - `closed_loop/sqd_de`: SQD with differential evolution of the circuit parameters
-    (SBD or DICE).
-  - `closed_loop/uhf-sqd`: the same closed loop on a broken-symmetry UHF reference, with the
-    unrestricted SBD solver and random sampling: on CPUs, or on one GPU per solve on ROQUO.
-    Several GPUs per solve and quantum devices are not yet supported.
-  - `qcsc_workflow_utility`: chemistry and solver helpers shared by the workflows.
-- `examples/`
-  End-to-end runnable examples for Miyabi and Fugaku.
-- `docs/`
-  Concept and architecture documents for the block-based execution model.
+- **No job scripts.** The workflow calls an HPC application like a function; QCSC Prefect
+  submits the job, waits for it and returns the result.
+- **Same code on every site.** Miyabi, Fugaku, Slurm clusters and the local machine differ
+  only in their site configuration.
+- **Switch HPC applications by name.** A workflow changes, for example, the solver by naming a
+  different one.
+
+Diagonalization solvers for SQD are the first such HPC applications; the reference workflows
+sample a subspace on a quantum computer and diagonalize the Hamiltonian in it with one of:
+
+| Solver | Method | Package |
+|---|---|---|
+| [DICE](https://github.com/caleb-johnson/Dice) | SHCI | [`qcsc-prefect-dice`](./packages/qcsc-prefect-dice) |
+| [SBD](https://github.com/r-ccs-cms/sbd) | Davidson | [`qcsc-prefect-sbd`](./packages/qcsc-prefect-sbd) |
+| [fulqrum](https://github.com/Qiskit/qiskit-fulqrum) | Subspace eigensolver (CPU / GPU) | [`qcsc-prefect-fulqrum`](./packages/qcsc-prefect-fulqrum) |
+
+The solvers are not installed by `pip`; each is built once per site. Other HPC applications,
+such as fragmentation methods, are integrated the same way.
+
+## How It Works
+
+<p align="center">
+  <img src="docs/images/img-overview.svg" alt="The workflow refers to the quantum backend and the HPC application by name; the workflow host submits the jobs, and each system's configuration decides where they run." width="760">
+</p>
+
+- Set up the site configuration once on each system: the HPC application build, queue,
+  project and MPI layout.
+- The workflow refers to it by name, so the same code runs on every system.
+- The workflow runs on a workflow host, such as a pre/post node; QCSC Prefect submits its jobs to
+  the quantum computer and the HPC system.
+- Moving to another system means adding its configuration; the workflow does not change.
+
+[HPC-Prefect Concept](./docs/concept.md) explains the model in detail.
+
+## How This Repository Is Meant to Be Used
+
+QCSC Prefect has two layers with different purposes.
+
+- **Toolkit (`packages/`, published on PyPI).** Everything needed to write your own QCSC
+  workflows with Prefect: HPC site configuration and scheduler adapters, job submission,
+  quantum execution through QRMI, and integrations with native HPC applications
+  (DICE, SBD, fulqrum). Install it with `pip install "qcsc-prefect[...]"`. These packages are
+  versioned together and are the supported public API.
+- **Reference workflows (`algorithms/`, not published).** Complete workflows, such as SQD and
+  SKQD, that show how the toolkit is meant to be combined. They are run from a clone of this
+  repository, and their internals may change without notice.
+
+**Build your own workflow.** To build a workflow on top of the reference workflows, clone (or
+fork) this repository and add it as a new directory under `algorithms/`; see
+[algorithms/README.md](./algorithms/README.md).
+
+**Bring your own HPC application.** To call your own HPC application, such as an MPI program,
+from a workflow, follow the BitCount tutorial for
+[Miyabi](./docs/tutorials/create_qcsc_workflow_for_miyabi.md),
+[Fugaku](./docs/tutorials/create_qcsc_workflow_for_fugaku.md) or
+[a local Slurm cluster](./docs/tutorials/create_qcsc_workflow_for_local_slurm.md). It builds an
+MPI program, configures it for the site and runs it from a workflow.
+
+**Try a single feature.** `examples/` holds minimal demos of single features, such as a
+hello-world job per HPC site or QRMI sampling.
+
+## Documentation
+
+Full documentation: https://qiskit-community.github.io/qcsc-prefect/
+
+- **Understand the model:** [HPC-Prefect Concept](./docs/concept.md)
+- **Write your first workflow:** BitCount tutorial for
+  [Miyabi](./docs/tutorials/create_qcsc_workflow_for_miyabi.md),
+  [Fugaku](./docs/tutorials/create_qcsc_workflow_for_fugaku.md) or
+  [a local Slurm cluster](./docs/tutorials/create_qcsc_workflow_for_local_slurm.md);
+  hello demo for [Miyabi](./examples/miyabi_prefect_hello_demo/README.md) or
+  [Fugaku](./examples/fugaku_prefect_hello_demo/README.md)
+- **Run a reference workflow:** [SQD](./algorithms/sqd/README.md),
+  [SKQD](./algorithms/skqd/README.md),
+  [SQD-DE](./docs/tutorials/run_sbd_closed_loop_workflow.md)
+  ([Fugaku](./docs/tutorials/run_sbd_closed_loop_workflow_fugaku.md)),
+  [UHF-SQD](./docs/tutorials/run_uhf_sqd_closed_loop_workflow.md)
+- **Use a solver:** [DICE](./docs/howto/howto_use_dice_prefect.md),
+  [SBD](./packages/qcsc-prefect-sbd/README.md),
+  [fulqrum](./docs/howto/howto_use_fulqrum_prefect.md);
+  [size the solver resources](./docs/tutorials/configure_sqd_solver_resources.md)
+- **Run quantum circuits:** [Native Qiskit on Prefect](./docs/howto/howto_use_native_qiskit_prefect.md),
+  [quantum sources](./docs/howto/howto_use_quantum_source.md),
+  [QRMI on Slurm](./docs/howto/howto_qrmi_slurm_sampler.md)
 
 ## Installation
 
@@ -116,186 +152,41 @@ uv run pytest
 The root `pyproject.toml` is a workspace coordinator and is not the package published to PyPI.
 Each package under `packages/` remains independently buildable.
 
-## DICE Integration
+The HPC applications themselves are not installed by `pip`; build them on each target system:
 
-`qcsc-prefect-dice` is a Python-side integration package. Installing it provides Prefect
-tasks/blocks, scheduler templates, DICE input/output handling, and documentation. It does
-not build, download, vendor, or install the external DICE/SBD executable.
+- DICE and SBD: see [DICE](./docs/howto/howto_use_dice_prefect.md) and
+  [SBD](./packages/qcsc-prefect-sbd/README.md). Build SBD drivers from the current
+  `packages/qcsc-prefect-sbd/native/main.cc`, so that they report their integral layout
+  (`sbd_build_info.txt`); a restricted run on a driver without that report logs a warning and
+  its energy is not verified, and an unrestricted run requires it. The unrestricted driver
+  `diag_uhf` for `algorithms/uhf-sqd` is built with `UHF=1`.
+- fulqrum: build it with `packages/qcsc-prefect-fulqrum/native/build_fulqrum.sh`.
 
-The DICE/SBD executable must already be compiled on the target HPC system. Build instructions
-are site-specific because compilers, MPI stacks, BLAS/LAPACK libraries, GPU support, filesystem
-layout, and scheduler environments differ across HPC systems.
+## Repository Structure
 
-Configure the DICE executable through the command configuration used by the target HPC profile.
-In the current block model, the `CommandBlock` names the executable key and the `HPCProfileBlock`
-maps that key to the executable path visible on the target HPC system:
-
-```python
-from qcsc_prefect_blocks.common.blocks import CommandBlock, HPCProfileBlock
-
-CommandBlock(
-    command_name="dice",
-    executable_key="dice_solver",
-    description="DICE SHCI solver executable",
-    default_args=[],
-).save("cmd-dice-solver", overwrite=True)
-
-HPCProfileBlock(
-    hpc_target="miyabi",
-    queue_cpu="regular-c",
-    queue_gpu="regular-g",
-    project_cpu="gz00",
-    project_gpu="gz00",
-    executable_map={
-        "dice_solver": "/work/gz00/<user>/dice/bin/Dice",
-    },
-).save("hpc-miyabi-dice", overwrite=True)
+```
+qcsc-prefect/
+├── packages                      toolkit, published on PyPI
+│   ├── qcsc-prefect              meta-package for the core packages
+│   ├── qcsc-prefect-core         common execution model (ExecutionProfile)
+│   ├── qcsc-prefect-blocks       command, execution-profile and HPC-profile schemas
+│   ├── qcsc-prefect-adapters     local runtime and scheduler adapters per target
+│   ├── qcsc-prefect-executor     entry points that dispatch jobs to a target
+│   ├── qcsc-prefect-qiskit       quantum execution through QRMI and Qiskit Runtime
+│   ├── qcsc-prefect-dice         DICE SHCI solver
+│   ├── qcsc-prefect-fulqrum      fulqrum subspace eigensolver
+│   └── qcsc-prefect-sbd          SBD Davidson solver
+├── algorithms                    reference workflows, not published
+├── examples                      minimal demos of single features
+├── docs                          concept, tutorials and how-to guides
+├── scripts                       release tooling
+└── pyproject.toml                uv workspace coordinator
 ```
 
-Generated Miyabi, Fugaku, and Slurm job scripts include a preflight check that runs on the
-HPC node before launching the job. The script fails early with a clear message if the configured
-executable path is empty, missing, not executable, or not found on `PATH`.
+The reference workflows (SQD, SKQD, SQD-DE, UHF-SQD) are listed in
+[algorithms/README.md](./algorithms/README.md).
 
-For execution on the Prefect worker itself, set `HPCProfileBlock.hpc_target="local"`.
-Local execution invokes the mapped executable directly without a shell, job script, or scheduler.
-`environments` are merged into the process environment; `modules` and `pre_commands` are not
-supported and cause an error before the process starts.
+## Contributing
 
-See [DICE Integration](./docs/howto/howto_use_dice_prefect.md) for a longer setup example.
-
-## Fulqrum Integration
-
-`qcsc-prefect-fulqrum` runs the [fulqrum](https://github.com/Qiskit/qiskit-fulqrum)
-subspace eigensolver through the same block model. Its `FulqrumSolverJob` has the same `run()`
-signature and `SCIResult` return type as `DiceSHCISolverJob`, so SQD workflows can switch
-solvers by changing the solver block.
-
-Like DICE, fulqrum itself is not installed by `pip`. Build it per site with
-`packages/qcsc-prefect-fulqrum/native/build_fulqrum.sh`, which pins the fulqrum 1.0.0 release candidate (branch `v1.0.0-rc`), with
-`FULQRUM_WITH_GPU=1` for the GPU backends. Then install `qcsc-prefect-fulqrum` into that
-environment with `--no-deps`. The compute node needs only fulqrum and its dependencies, and
-runs the `qcsc-fulqrum-solve` entry point. The solver runs on CPUs, on the GPUs of one node,
-or on one MPI rank per GPU across nodes, selected by the solver block's `backend`. Install the package
-from the source checkout on the workflow host:
-
-```bash
-pip install -e packages/qcsc-prefect-fulqrum
-```
-
-It is not a uv workspace member, because uv would resolve its `[solver]` extra for
-`uv sync --all-packages`. Its tests still run with `uv run pytest`.
-
-See [Fulqrum Integration](./docs/howto/howto_use_fulqrum_prefect.md) for the block setup and
-[algorithms/open_loop/sqd](./algorithms/open_loop/sqd/README.md) for the `sqd` workflow, which uses
-fulqrum by default.
-
-## Documentation
-
-- Concept and architecture:
-  - [HPC-Prefect Concept](./docs/concept.md)
-- Example guides:
-  - [BitCount Tutorial for Miyabi](./docs/tutorials/create_qcsc_workflow_for_miyabi.md)
-  - [BitCount Tutorial for Fugaku](./docs/tutorials/create_qcsc_workflow_for_fugaku.md)
-  - [Native Qiskit on Prefect](./docs/howto/howto_use_native_qiskit_prefect.md)
-  - [Fulqrum Integration](./docs/howto/howto_use_fulqrum_prefect.md)
-  - [Miyabi Hello Demo](./examples/miyabi_prefect_hello_demo/README.md)
-  - [Fugaku Hello Demo](./examples/fugaku_prefect_hello_demo/README.md)
-
-## Code Management
-
-Code quality checks are configured with pre-commit (`.pre-commit-config.yaml`):
-
-- `ruff check --fix`
-- `ruff format`
-- `bandit` (Python security checks for medium/high-confidence findings)
-- `detect-secrets` (secret scanning backed by `.secrets.baseline`)
-- basic repository hygiene hooks (`check-yaml`, trailing whitespace, EOF fix, merge conflict checks)
-
-The `CI` workflow (`.github/workflows/ci.yml`) runs on every pull request and on pushes to `main`:
-
-- `Lint`: `ruff check` and `ruff format --check`
-- `Test (Python 3.11–3.13)`: `pytest` against all workspace packages
-- `CI OK`: aggregate status; use this as the required check for branch protection
-
-`pytest` and `ruff` are defined in the root `dev` dependency group, which `uv sync` installs by default.
-The ruff version is pinned so pre-commit and CI produce identical results; to upgrade it, bump the pin
-in the root `pyproject.toml` and run `uv run ruff format .` in a dedicated pull request.
-Miyabi/Fugaku integration tests are skipped in CI and must be run manually on the login nodes.
-
-## Versioning Policy
-
-Each sub-package under `packages/` maintains its own version in its own `pyproject.toml`.
-The root project is a workspace coordinator (`qcsc-prefect-workspace`) and is not intended for distribution.
-For a coordinated PyPI release, keep the `qcsc-prefect-*` package versions and exact internal
-dependency pins aligned, for example `0.1.0`.
-
-## Release Workflow
-
-Maintainers publish through GitHub Actions with PyPI Trusted Publishing.
-Do not add PyPI API tokens or password secrets to this repository.
-
-Normal release flow:
-
-1. Run the `Prepare release` workflow with `old_version` and `new_version`.
-2. Open a pull request manually from the generated `release/v<new_version>` branch.
-3. Review and merge the release PR.
-4. Push tag `v<new_version>`.
-5. Approve the `pypi` environment deployment in GitHub Actions.
-6. Confirm PyPI installation.
-
-After release, verify installation with:
-
-```bash
-python -m pip install "qcsc-prefect==<version>"
-python -m pip install "qcsc-prefect[all]==<version>"
-```
-
-Release notes:
-
-- Use the release workflows for normal releases; do not use PyPI API tokens.
-- Trusted Publisher is already configured for the PyPI projects.
-- The `pypi-publish.yml` workflow validates tag/package version consistency before publishing.
-- The DICE/SBD executable is not installed by `pip`.
-- DICE/SBD must be built separately for each target HPC environment.
-- SBD drivers must be rebuilt from the current `packages/qcsc-prefect-sbd/native/main.cc`, so
-  that they report their integral layout (`sbd_build_info.txt`); check that each HPC profile
-  points at a rebuilt binary. A restricted run on a driver without that report logs a warning,
-  and its energy is not verified; an unrestricted run requires it. The unrestricted driver
-  `diag_uhf` for `algorithms/closed_loop/uhf-sqd` is built with `UHF=1`.
-- The fulqrum solver is not installed by `pip` either; build it per site with
-  `packages/qcsc-prefect-fulqrum/native/build_fulqrum.sh`.
-- If a broken release is published, prefer yanking over deleting.
-
-### Release Validation Note
-
-For the `0.1.0` packaging validation:
-
-- GitHub Actions build-only dry run completed.
-- All packages built into wheel and sdist distributions.
-- `twine check` passed.
-- Local install from `dist/` passed with
-  `pip install --find-links qcsc-prefect-dist "qcsc-prefect[all]==0.1.0"`.
-- The Qiskit integration import path is `qcsc_prefect.integrations.qiskit`.
-- The DICE executable is not installed by `pip`; it must be built separately on the target HPC system.
-- TestPyPI Trusted Publisher registration for multiple packages is currently blocked by a suspected
-  PyPI/TestPyPI pending publisher issue, so no actual upload was performed.
-
-## Contribution Guidelines
-
-1. Install pre-commit hooks:
-   - `pre-commit install`
-2. Run checks before commit:
-   - `pre-commit run --all-files`
-   - or let them run automatically on `git commit`
-3. Run the same checks as CI before opening a pull request:
-   - `uv run ruff check .`
-   - `uv run ruff format --check .`
-   - `uv run pytest`
-4. (Optional) Hide the bulk formatting commit from local `git blame`:
-   - `git config blame.ignoreRevsFile .git-blame-ignore-revs`
-
-When adding a new HPC target, include:
-
-- adapter implementation under `packages/qcsc-prefect-adapters/`
-- executor integration under `packages/qcsc-prefect-executor/`
-- at least one runnable example under `examples/`
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for development setup and checks, and
+[RELEASING.md](./RELEASING.md) for the release process.

@@ -1,6 +1,6 @@
 # Size the SQD diagonalization for your HPC resources
 
-The open-loop SQD workflow (`algorithms/open_loop/sqd`) diagonalizes each subspace with one of
+The open-loop SQD workflow (`algorithms/sqd`) diagonalizes each subspace with one of
 three solvers: [Fulqrum](https://github.com/Qiskit/qiskit-fulqrum), [SBD](https://github.com/r-ccs-cms/sbd),
 or [DICE](https://github.com/caleb-johnson/Dice). Each solver splits the work across processes,
 threads, and GPUs in its own way. This tutorial links the hardware of a node to the memory that a
@@ -116,7 +116,7 @@ eigensolver picks a value (20 for `scipy`), so set it when you size a run with t
 
 ## Map block fields to scheduler requests
 
-`sqd-create-blocks` merges the system profile (`sqd_common/profiles/<profile>.toml`), its
+`sqd-create-blocks` merges the system profile (`sqd/profiles/<profile>.toml`), its
 `[<solver>]` table, your top-level keys, and your `[<solver>]` table, in that order. The result
 fills the execution profile block and the HPC profile block. The following table shows where
 each field goes in the job script.
@@ -279,7 +279,7 @@ DICE runs `mpiprocs` ranks on each node and supports Miyabi and Fugaku. The bund
 one OpenMP thread per rank. Each DICE rank holds data proportional to `D`, so more nodes do not
 reduce the memory of a rank. Fewer ranks per node reduce the memory of a node.
 
-A sweep on Miyabi-C (`algorithms/open_loop/sqd/perf/tuning_mpi_parameters_with_dice.ipynb`) fits
+A sweep on Miyabi-C (`algorithms/sqd/perf/tuning_mpi_parameters_with_dice.ipynb`) fits
 the total memory of a job, summed over its nodes, to a bilinear model:
 
 ```text
@@ -458,7 +458,7 @@ the batch script to `srun`, add `SRUN_CPUS_PER_TASK` with the same value to `[en
 Before a large run, create the blocks with `--dry-run` to print the resolved settings, and run
 one SQD iteration at a smaller `subspace_dim`. Then check the following items.
 
-1. **Resolved settings:** `sqd-create-blocks --config "$QCSC_PREFECT/algorithms/open_loop/sqd/sqd_blocks.toml" --dry-run` shows
+1. **Resolved settings:** `sqd-create-blocks --config "$QCSC_PREFECT/algorithms/sqd/sqd_blocks.toml" --dry-run` shows
    `num_nodes`, `mpiprocs`, `ompthreads`, `mpi_options`, and the solver grid. It fails when the
    SBD grid does not divide `num_nodes x mpiprocs`, when the Fulqrum `process_grid` does not
    match it, when the rank count of `mpi_options` or `max-proc-per-node` does not match it, or
@@ -480,7 +480,7 @@ one SQD iteration at a smaller `subspace_dim`. Then check the following items.
 - SBD, selected basis diagonalization: <https://github.com/r-ccs-cms/sbd>
 - DICE, as built by `packages/qcsc-prefect-dice/native/build_dice.sh`:
   <https://github.com/caleb-johnson/Dice>
-- DICE MPI tuning notebook: `algorithms/open_loop/sqd/perf/tuning_mpi_parameters_with_dice.ipynb`
+- DICE MPI tuning notebook: `algorithms/sqd/perf/tuning_mpi_parameters_with_dice.ipynb`
 - Fugaku system specifications, RIKEN R-CCS: <https://www.r-ccs.riken.jp/en/fugaku/about/>
 - ROQUO system configuration, RIKEN R-CCS:
   <https://www.r-ccs.riken.jp/en/outreach/topics/20251118-1>

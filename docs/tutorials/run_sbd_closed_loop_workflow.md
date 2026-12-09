@@ -6,7 +6,7 @@
 > `qrmi` or `qfw` to choose the platform, or pass another saved source Block name.
 > Older values `random`, `real-device` and `qfw` work only after source Blocks with
 > those names are saved. See [Quantum Sources](../howto/howto_use_quantum_source.md)
-> and the [SQD source configuration](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/closed_loop/sqd_de#quantum-sampling).
+> and the [SQD source configuration](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/sqd_de#quantum-sampling).
 
 
 This tutorial walks us through reproducing a Sample-based Quantum Diagonalization (SQD) experiment using the `qcsc-prefect` architecture.
@@ -129,8 +129,7 @@ uv pip install --no-deps \
   -e packages/qcsc-prefect-dice \
   -e packages/qcsc-prefect-sbd
 
-uv pip install -e algorithms/qcsc_workflow_utility
-uv pip install -e algorithms/closed_loop/sqd_de
+uv pip install -e algorithms/sqd_de
 ```
 
 Check that the packages are installed correctly:
@@ -143,7 +142,6 @@ qcsc-prefect-adapters               0.1.0
 qcsc-prefect-blocks                 0.1.0
 qcsc-prefect-core                   0.1.0
 qcsc-prefect-executor               0.1.0
-qcsc-workflow-utility              0.1.0
 sbd                                0.1.0
 ```
 
@@ -216,7 +214,7 @@ This approach uses automated block creation via script instead of manual UI edit
 ```bash
 cd /work/gz00/z12345/qcsc-prefect
 mkdir -p /work/gz00/z12345/sbd_jobs
-cp algorithms/closed_loop/sqd_de/sbd_blocks.example.toml algorithms/closed_loop/sqd_de/sbd_blocks.toml
+cp algorithms/sqd_de/sbd_blocks.example.toml algorithms/sqd_de/sbd_blocks.toml
 ```
 
 Update your prefect token (Only On Prem) if your token is expired.
@@ -229,9 +227,9 @@ prefect-auth login
 
 #### 4.2 Edit the configuration file
 
-Edit `algorithms/closed_loop/sqd_de/sbd_blocks.toml` and set the following parameters.
+Edit `algorithms/sqd_de/sbd_blocks.toml` and set the following parameters.
 ```bash
-vim algorithms/closed_loop/sqd_de/sbd_blocks.toml
+vim algorithms/sqd_de/sbd_blocks.toml
 ```
 
 Set at least:
@@ -265,7 +263,7 @@ Set at least:
 
 <img src="../images/icon-mdx.png" alt="mdx" width="50"/><br>
 ```bash
-python algorithms/closed_loop/sqd_de/create_blocks.py --config algorithms/closed_loop/sqd_de/sbd_blocks.toml
+python algorithms/sqd_de/create_blocks.py --config algorithms/sqd_de/sbd_blocks.toml
 ```
 
 This creates the following blocks (default names):
@@ -328,7 +326,7 @@ In the Prefect console, click **Run** → **Custom run** and set as following. A
 
 | Field | Value / Example |
 |---|---|
-| FCIDump File | `/work/gz00/z12345/qcsc-prefect/algorithms/closed_loop/sqd_de/data/fcidump_N2_MO.txt` |
+| FCIDump File | `/work/gz00/z12345/qcsc-prefect/algorithms/sqd_de/data/fcidump_N2_MO.txt` |
 | SQD Subspace Dimension (Optional) | `1000000` (start small for testing) |
 | Differential Evolution Iterations (Optional)| `1` (start small for testing) |
 | Quantum Source Block (Optional) | `quantum-source` |
@@ -391,7 +389,7 @@ prefect deployment inspect 'riken-sqd-de/riken_sqd_de'
 ```
 
 3) Locate the Flow definition in the repo
-The flow is defined in `algorithms/closed_loop/sqd_de/sbd/main.py`
+The flow is defined in `algorithms/sqd_de/sqd_de/main.py`
 
 ### 3.4 What happens in this architecture
 
@@ -449,11 +447,11 @@ Copy and edit the configuration file:
 
 <img src="../images/icon-mdx.png" alt="mdx" width="50"/><br>
 ```bash
-cp algorithms/closed_loop/sqd_de/sbd_blocks.toml algorithms/closed_loop/sqd_de/sbd_blocks_gpu.toml
-vim algorithms/closed_loop/sqd_de/sbd_blocks_gpu.toml
+cp algorithms/sqd_de/sbd_blocks.toml algorithms/sqd_de/sbd_blocks_gpu.toml
+vim algorithms/sqd_de/sbd_blocks_gpu.toml
 ```
 
-Edit `algorithms/closed_loop/sqd_de/sbd_blocks_gpu.toml` and change:
+Edit `algorithms/sqd_de/sbd_blocks_gpu.toml` and change:
 
 | Parameter | Value / Example |
 |---|---|
@@ -481,7 +479,7 @@ Edit `algorithms/closed_loop/sqd_de/sbd_blocks_gpu.toml` and change:
 Run:
 
 ```bash
-python algorithms/closed_loop/sqd_de/create_blocks.py --config algorithms/closed_loop/sqd_de/sbd_blocks_gpu.toml
+python algorithms/sqd_de/create_blocks.py --config algorithms/sqd_de/sbd_blocks_gpu.toml
 ```
 
 This creates a GPU block set that can coexist with the CPU block set.
