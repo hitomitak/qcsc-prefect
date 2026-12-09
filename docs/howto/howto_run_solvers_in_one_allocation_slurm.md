@@ -65,7 +65,7 @@ flow parameters, with one walker:
 
 ```python
 parameters = FlowParameters(
-    fcidump="algorithms/closed_loop/uhf-sqd/data/fcidump_NH2_STO3G.txt",
+    fcidump="algorithms/uhf-sqd/data/fcidump_NH2_STO3G.txt",
     solver_block_ref="sbd_solver_job/sbd-uhf-solver-roquo-gpu",
     de_params={"num_walkers": 1, "iterations": 1},
     n_recovery_steps=2,

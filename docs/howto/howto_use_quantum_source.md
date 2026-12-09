@@ -162,7 +162,7 @@ work if source Blocks with those exact names are saved. Random mode also needs a
 source Block, though it never loads a runtime/resource Block or a platform SDK.
 
 The algorithm's `[source]` configuration creates the common Block. See its
-[README](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/closed_loop/sqd_de#quantum-sampling)
+[README](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/sqd_de#quantum-sampling)
 for configuration. Other algorithms can adopt the same Block API independently;
 the open-loop flows retain their current parameter behavior.
 

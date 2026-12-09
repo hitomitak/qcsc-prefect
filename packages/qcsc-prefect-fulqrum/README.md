@@ -39,6 +39,17 @@ compiler, Python headers, `pkg-config` and a BLAS/LAPACK that has a `.pc` file
 (for example `openblas-devel`). The default `scipy` eigensolver needs none of
 this.
 
+## Installation
+
+Install the package from the source checkout on the workflow host:
+
+```bash
+pip install -e packages/qcsc-prefect-fulqrum
+```
+
+It is not a uv workspace member, because uv would resolve its `[solver]` extra for
+`uv sync --all-packages`. Its tests still run with `uv run pytest`.
+
 ## Backends
 
 `FulqrumSolverOptions(backend=...)`, or the `backend` field of

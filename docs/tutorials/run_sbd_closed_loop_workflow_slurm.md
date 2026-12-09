@@ -6,7 +6,7 @@
 > `qrmi` or `qfw` to choose the platform, or pass another saved source Block name.
 > Older values `random`, `real-device` and `qfw` work only after source Blocks with
 > those names are saved. See [Quantum Sources](../howto/howto_use_quantum_source.md)
-> and the [SQD source configuration](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/closed_loop/sqd_de#quantum-sampling).
+> and the [SQD source configuration](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/sqd_de#quantum-sampling).
 
 
 This tutorial demonstrates a Sample-based Quantum Diagonalization (SQD) workflow 
@@ -171,11 +171,10 @@ uv pip install --no-deps \
   -e packages/qcsc-prefect-sbd
 ```
 
-Install the workflow utility and SBD packages:
+Install the workflow package:
 
 ``` bash
-uv pip install -e algorithms/qcsc_workflow_utility
-uv pip install -e algorithms/closed_loop/sqd_de
+uv pip install -e algorithms/sqd_de
 ```
 
 Check the installation:
@@ -187,7 +186,6 @@ qcsc-prefect-adapters              0.2.5
 qcsc-prefect-blocks                0.2.5
 qcsc-prefect-core                  0.2.5
 qcsc-prefect-executor              0.2.5
-qcsc-workflow-utility              0.1.0
 sbd                                0.1.0
 
 ```
@@ -272,14 +270,14 @@ mkdir -p /path/to/sbd_jobs
 Copy the Slurm example configuration to create your local configuration:
 
 ``` bash
-cp /path/to/qcsc-prefect/algorithms/closed_loop/sqd_de/sbd_blocks.slurm.example.toml \
-   /path/to/qcsc-prefect/algorithms/closed_loop/sqd_de/sbd_blocks.toml
+cp /path/to/qcsc-prefect/algorithms/sqd_de/sbd_blocks.slurm.example.toml \
+   /path/to/qcsc-prefect/algorithms/sqd_de/sbd_blocks.toml
 ```
 
 Edit the local configuration:
 
 ``` bash
-vim /path/to/qcsc-prefect/algorithms/closed_loop/sqd_de/sbd_blocks.toml
+vim /path/to/qcsc-prefect/algorithms/sqd_de/sbd_blocks.toml
 ```
 
 At minimum, configure:
@@ -342,7 +340,7 @@ See [How to Run and Access a Prefect Server on a Slurm Login Node](../howto/howt
 Run the block creation script using the Slurm configuration:
 
 ``` bash
-python /path/to/qcsc-prefect/algorithms/closed_loop/sqd_de/create_blocks.py --config /path/to/qcsc-prefect/algorithms/closed_loop/sqd_de/sbd_blocks.toml
+python /path/to/qcsc-prefect/algorithms/sqd_de/create_blocks.py --config /path/to/qcsc-prefect/algorithms/sqd_de/sbd_blocks.toml
 ```
 
 The script creates the reusable configuration needed by `SBDSolverJob`
@@ -459,7 +457,7 @@ For an initial test, use parameters similar to:
 
 | Field | Value / Example |
 |---|---|
-| FCIDump File | `/path/to/qcsc-prefect/algorithms/closed_loop/sqd_de/data/fcidump_N2_MO.txt` |
+| FCIDump File | `/path/to/qcsc-prefect/algorithms/sqd_de/data/fcidump_N2_MO.txt` |
 | SQD Subspace Dimension | `1000000` |
 | Differential Evolution Iterations | `1` |
 | Quantum Source Block | `quantum-source` |
@@ -476,7 +474,7 @@ workflow and Slurm path without a quantum device.
 After validating Slurm execution, replace the `[source.config]` table with
 `kind="qrmi"`, `block_name="qrmi-runtime"` and `tags=["res: quantum"]`, and configure
 the `[runtime]` tables for that referenced runtime (see the
-[SQD source setup](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/closed_loop/sqd_de#quantum-sampling)).
+[SQD source setup](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/sqd_de#quantum-sampling)).
 Run `create_blocks.py` again to save the settings. Keep `quantum_source="quantum-source"`
 in the flow; no new algorithm parameter value is needed.
 
@@ -611,8 +609,8 @@ prefect block ls
 Then recreate the Blocks if necessary:
 
 ``` bash
-python algorithms/closed_loop/sqd_de/create_blocks.py \
-  --config algorithms/closed_loop/sqd_de/sbd_blocks.toml
+python algorithms/sqd_de/create_blocks.py \
+  --config algorithms/sqd_de/sbd_blocks.toml
 ```
 
 ------------------------------------------------------------------------

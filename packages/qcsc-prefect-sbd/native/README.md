@@ -299,8 +299,8 @@ packages/qcsc-prefect-sbd/native/diag
 executable in the SBD block configuration file:
 
 ```toml
-# algorithms/open_loop/sqd/sqd_blocks.toml, in its [sbd] table
-# (or algorithms/closed_loop/sqd_de/sbd_blocks.toml, or the block config of another algorithm)
+# algorithms/sqd/sqd_blocks.toml, in its [sbd] table
+# (or algorithms/sqd_de/sbd_blocks.toml, or the block config of another algorithm)
 sbd_executable = "/abs/path/to/qcsc-prefect/packages/qcsc-prefect-sbd/native/diag"
 ```
 

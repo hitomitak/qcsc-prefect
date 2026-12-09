@@ -1,0 +1,53 @@
+# [4Fe-4S] recovery on ROQUO: each solve is one Slurm job on the four GB200 GPUs of a node, one
+# MPI rank per GPU (docs/tutorials/run_uhf_sqd_fe4s4_recovery.md). Create the blocks with:
+#   uhf-sqd-create-blocks uhf_sqd_blocks.roquo-fe4s4.toml
+#
+# The flow runs on the login node. Build diag-gpu_uhf-mpi first, on a compute node, with
+# MPI=1 UHF=1 and the nvhpc-openmpi modules ("ROQUO" in packages/qcsc-prefect-sbd/native/README.md).
+# The Davidson settings are the source's recovery settings (kunalroy332/qcsc-prefect,
+# run_recover.py and sweep/run_fe4s4_recover.py), not the uhf-sqd-create-blocks defaults.
+
+[solver]
+hpc_target = "slurm"
+queue = "roquo"                    # the GPU partition
+project = "YOUR_ROQUO_ACCOUNT"     # the Slurm account
+# On a file system that the login node and the compute nodes both see:
+root_dir = "/path/to/work/uhf-sqd-fe4s4"
+sbd_executable = "/path/to/qcsc-prefect/packages/qcsc-prefect-sbd/native/diag-gpu_uhf-mpi"
+
+solver_mode = "gpu"
+resource_class = "gpu"
+num_nodes = 1
+gpus_per_node = 4                  # the whole node
+mpiprocs = 4                       # one rank per GPU
+ompthreads = 36                    # per rank: ROQUO gives 36 cores per GPU
+# SBD's communicator grid, the source's ROQUO one: 2 x 2 over the four ranks.
+task_comm_size = 1
+adet_comm_size = 2
+bdet_comm_size = 2
+launcher = "srun"
+# srun does not take --cpus-per-task from sbatch (Slurm 22.05 and later), so pass it here.
+mpi_options = ["--mpi=pmix", "--cpus-per-task=36"]
+pre_commands = [
+    # Set on the login node for PySCF's OpenBLAS (tutorial troubleshooting); not for the GPUs.
+    "unset OPENBLAS_CORETYPE",
+    "module purge",
+    "module load gcc/14 nvhpc/26.5 nvhpc-openmpi/26.5",
+]
+environments = { UCX_CUDA_IPC_CACHE = "y", UCX_CUDA_IPC_CACHE_MAX_SIZE = "2G", UCX_CUDA_IPC_CACHE_MAX_REGIONS = "4096" }
+walltime = "04:00:00"
+timeout_seconds = 14400            # how long the flow waits for one solve job
+
+# The source's recovery settings: Davidson block 20, 5 restarts, the default tolerance, and half
+# of each spin's determinants carried to the next step.
+block = 20
+iteration = 5
+tolerance = 1e-2
+carryover_ratio = 0.5
+carryover_type = 1
+
+# Names of their own, so that the blocks of other tutorials stay as they are.
+command_block_name = "cmd-sbd-uhf-solver-roquo-fe4s4"
+execution_profile_block_name = "exec-sbd-uhf-roquo-fe4s4"
+hpc_profile_block_name = "hpc-roquo-fe4s4-sbd-uhf"
+solver_block_name = "sbd-uhf-solver-roquo-fe4s4"
