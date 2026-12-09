@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 140" width="560" height="140" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>QCSC Prefect</title>
+  <defs>
+    <linearGradient id="flow" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4a6fd0"/>
+      <stop offset="0.5" stop-color="#c98a2b"/>
+      <stop offset="1" stop-color="#3a8a55"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Quantum: a qubit on its Bloch sphere -->
+  <circle cx="62" cy="70" r="36" fill="none" stroke="#4a6fd0" stroke-width="5"/>
+  <ellipse cx="62" cy="70" rx="36" ry="12" fill="none" stroke="#4a6fd0" stroke-width="2.5" opacity="0.55"/>
+  <line x1="62" y1="70" x2="84" y2="44" stroke="#4a6fd0" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="84" cy="44" r="6.5" fill="#4a6fd0"/>
+
+  <!-- Flow: the workflow fans out from the qubit to the nodes -->
+  <g fill="none" stroke="url(#flow)" stroke-width="5" stroke-linecap="round">
+    <path d="M102 70 C 132 70, 136 37, 168 37"/>
+    <path d="M102 70 L 168 70"/>
+    <path d="M102 70 C 132 70, 136 103, 168 103"/>
+  </g>
+
+  <!-- HPC: compute nodes -->
+  <g fill="#3a8a55">
+    <rect x="174" y="26" width="22" height="22" rx="4"/>
+    <rect x="202" y="26" width="22" height="22" rx="4" opacity="0.7"/>
+    <rect x="174" y="59" width="22" height="22" rx="4"/>
+    <rect x="202" y="59" width="22" height="22" rx="4" opacity="0.7"/>
+    <rect x="174" y="92" width="22" height="22" rx="4"/>
+    <rect x="202" y="92" width="22" height="22" rx="4" opacity="0.7"/>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="252" y="86" font-size="46" fill="#1f2328"><tspan font-weight="700">QCSC</tspan><tspan dx="12" font-weight="400" fill="#57606a">Prefect</tspan></text>
+</svg>

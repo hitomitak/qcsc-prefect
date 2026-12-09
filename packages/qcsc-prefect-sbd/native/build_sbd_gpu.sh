@@ -27,8 +27,7 @@ fi
 # directly. On ROQUO, build and run it with gcc/14 nvhpc/26.5 nvhpc-openmpi/26.5, the stack of
 # the gb-demo SBD application: with hpcx/2.50, two ranks hung in the first Hamiltonian product
 # (2026-11-30), with and without host staging. NON_CUDA_AWARE_MPI=1 stages MPI through host
-# memory (-DSBD_NON_CUDA_AWARE_MPI), as the UHF-SQD source's build did (kunalroy332/qcsc-prefect
-# 3968e58, there diag-gpu_uhf-mpi-hpcx250). NCCL is taken from the NVIDIA HPC SDK.
+# memory (-DSBD_NON_CUDA_AWARE_MPI), as the UHF-SQD source's build did. NCCL is taken from the NVIDIA HPC SDK.
 # -DSBD_USE_CUBLAS is left out: Davidson then sums across ranks with NCCL without cuBLAS.
 if [ "${MPI:-0}" = "1" ]; then
     command -v nvc++ >/dev/null 2>&1 || {

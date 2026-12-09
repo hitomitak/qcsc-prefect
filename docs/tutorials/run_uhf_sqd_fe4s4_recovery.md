@@ -62,7 +62,7 @@ not needed to re-diagonalize the pool.
 
 > **The pool only works with this FCIDUMP.** Its bits index determinants of this file's orbital
 > basis. The file of the same name in this repository,
-> `algorithms/closed_loop/sqd_de/data/fcidump_Fe4S4_MO.txt`, is an older one with other
+> `algorithms/sqd_de/data/fcidump_Fe4S4_MO.txt`, is an older one with other
 > contents; do not use it here. The Zenodo file equals the source repository's
 > `algorithms/sbd/data/fcidump_Fe4S4_MO.txt` at `149c564`.
 
@@ -71,11 +71,11 @@ not needed to re-diagonalize the pool.
 Build `diag-gpu_uhf-mpi` as in Step 8 of
 [the NH2 tutorial](run_uhf_sqd_closed_loop_workflow.md) (`MPI=1 UHF=1`, with
 `gcc/14 nvhpc/26.5 nvhpc-openmpi/26.5`). Then copy
-[uhf_sqd_blocks.roquo-fe4s4.example.toml](https://github.com/qiskit-community/qcsc-prefect/blob/main/algorithms/closed_loop/uhf-sqd/uhf_sqd_blocks.roquo-fe4s4.example.toml),
+[uhf_sqd_blocks.roquo-fe4s4.example.toml](https://github.com/qiskit-community/qcsc-prefect/blob/main/algorithms/uhf-sqd/uhf_sqd_blocks.roquo-fe4s4.example.toml),
 set `project`, `root_dir` and `sbd_executable`, and create the blocks:
 
 ```bash
-cp algorithms/closed_loop/uhf-sqd/uhf_sqd_blocks.roquo-fe4s4.example.toml uhf_sqd_fe4s4.toml
+cp algorithms/uhf-sqd/uhf_sqd_blocks.roquo-fe4s4.example.toml uhf_sqd_fe4s4.toml
 uhf-sqd-create-blocks uhf_sqd_fe4s4.toml
 ```
 

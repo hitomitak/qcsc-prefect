@@ -396,7 +396,7 @@ Preparation:
 
 Example runtime commands:
 
-<img src="./images/icon-mdx.png" alt="mdx" width="50"/><br>
+<img src="../images/icon-mdx.png" alt="mdx" width="50"/><br>
 ```bash
 python examples/prefect_bitcount_demo/flow_optimized.py \
   --quantum-source real-device \
@@ -425,7 +425,7 @@ In this pair, the changing runtime parameters are `--execution-profile-block` an
 
 If you have not created the legacy tutorial assets yet, generate them first:
 
-<img src="./images/icon-mdx.png" alt="mdx" width="50"/><br>
+<img src="../images/icon-mdx.png" alt="mdx" width="50"/><br>
 ```bash
 python examples/prefect_bitcount_demo/create_blocks.py \
   --config examples/prefect_bitcount_demo/bitcount_blocks.toml \

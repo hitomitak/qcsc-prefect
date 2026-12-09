@@ -6,7 +6,7 @@
 > `qrmi` or `qfw` to choose the platform, or pass another saved source Block name.
 > Older values `random`, `real-device` and `qfw` work only after source Blocks with
 > those names are saved. See [Quantum Sources](../howto/howto_use_quantum_source.md)
-> and the [SQD source configuration](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/closed_loop/sqd_de#quantum-sampling).
+> and the [SQD source configuration](https://github.com/qiskit-community/qcsc-prefect/tree/main/algorithms/sqd_de#quantum-sampling).
 
 
 This tutorial walks us through reproducing a Sample-based Quantum Diagonalization (SQD) experiment using the `qcsc-prefect` architecture.
@@ -133,8 +133,7 @@ uv pip install --no-deps \
   -e packages/qcsc-prefect-dice \
   -e packages/qcsc-prefect-sbd
 
-uv pip install -e algorithms/qcsc_workflow_utility
-uv pip install -e algorithms/closed_loop/sqd_de
+uv pip install -e algorithms/sqd_de
 ```
 
 
@@ -148,7 +147,6 @@ qcsc-prefect-blocks                 0.1.0
 qcsc-prefect-core                   0.1.0
 qcsc-prefect-executor               0.1.0
 prefect-sbd                        0.1.0
-qcsc-workflow-utility              0.1.0
 sbd                                0.1.0
 ```
 
@@ -206,8 +204,8 @@ We will use this path in the next step.
 
 <img src="../images/icon-prepost-fugaku.png" alt="prepost" width="70"/><br>
 ```
-cp algorithms/closed_loop/sqd_de/sbd_blocks.fugaku.example.toml algorithms/closed_loop/sqd_de/sbd_blocks.toml
-vim algorithms/closed_loop/sqd_de/sbd_blocks.toml
+cp algorithms/sqd_de/sbd_blocks.fugaku.example.toml algorithms/sqd_de/sbd_blocks.toml
+vim algorithms/sqd_de/sbd_blocks.toml
 ```
 
 #### 4.2 Edit the configuration file
@@ -222,7 +220,7 @@ The copied example already contains the Fugaku tutorial baseline:
 - `script_filename = "sbd_solver.pjm"`
 - `metrics_artifact_key = "fugaku-sbd-metrics"`
 
-Edit `algorithms/closed_loop/sqd_de/sbd_blocks.toml` and update at least:
+Edit `algorithms/sqd_de/sbd_blocks.toml` and update at least:
 
 - `group`
 - `queue`
@@ -249,8 +247,8 @@ Edit `algorithms/closed_loop/sqd_de/sbd_blocks.toml` and update at least:
 
 <img src="../images/icon-prepost-fugaku.png" alt="prepost" width="70"/><br>
 ```bash
-python algorithms/closed_loop/sqd_de/create_blocks.py \
-  --config algorithms/closed_loop/sqd_de/sbd_blocks.toml \
+python algorithms/sqd_de/create_blocks.py \
+  --config algorithms/sqd_de/sbd_blocks.toml \
   --hpc-target fugaku
 ```
 
@@ -298,7 +296,7 @@ In the Prefect console, click **Run** → **Custom run** and set at least:
 
 | Field | Value / Example |
 |---|---|
-| FCIDump File | `/path/to/work/qcsc-prefect/algorithms/closed_loop/sqd_de/data/fcidump_N2_MO.txt` |
+| FCIDump File | `/path/to/work/qcsc-prefect/algorithms/sqd_de/data/fcidump_N2_MO.txt` |
 | SQD Subspace Dimension (Optional) | `1000000` |
 | Differential Evolution Iterations (Optional) | `1` (start small for testing) |
 | Quantum Source Block (Optional) | `quantum-source` |
@@ -360,7 +358,7 @@ prefect deployment inspect 'riken-sqd-de/riken_sqd_de'
 
 3) Locate Flow definition
 
-The flow is defined in `algorithms/closed_loop/sqd_de/sbd/main.py`.
+The flow is defined in `algorithms/sqd_de/sqd_de/main.py`.
 
 ### 3.4 What happens in this architecture
 
