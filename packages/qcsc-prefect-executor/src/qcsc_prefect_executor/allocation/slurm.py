@@ -164,11 +164,16 @@ class SlurmLeaseBackend:
         ttl_seconds: int,
         poll_seconds: int,
         deadline: float,
+        gpus: int | None = None,
+        cpus: int | None = None,
+        memory: str | None = None,
     ) -> str:
         """Submit the holder job and return its id.
 
         The holder takes the solver's resource request (nodes, tasks, CPUs, GPUs, the HPC
         profile's partition, account, memory and allowed directives) with the lease's walltime.
+        ``gpus``, ``cpus`` and ``memory``, when given, replace ``--gpus-per-node``,
+        ``--cpus-per-task`` and ``--mem``; what is not given stays as the solver asks.
         The solver's modules, pre-commands, environment, launcher and arguments are left to the
         steps. The job name, ``--export=NIL``, ``--no-requeue`` and the walltime are also given
         on the command line, and the ``SBATCH_*`` variables of this process are removed, so
@@ -179,6 +184,11 @@ class SlurmLeaseBackend:
         holder = lease_dir / HOLDER_SCRIPT
         holder.write_text(render_holder_script())
         holder.chmod(0o755)
+        totals: dict[str, Any] = {}
+        if gpus is not None:
+            totals["gpus_per_node"] = gpus
+        if cpus is not None:
+            totals["ompthreads"] = cpus
         profile = dataclasses.replace(
             exec_profile,
             walltime=walltime,
@@ -188,6 +198,7 @@ class SlurmLeaseBackend:
             pre_commands=[],
             environments={},
             arguments=[str(holder), str(lease_dir), str(ttl_seconds), str(poll_seconds)],
+            **totals,
         )
         owned = (f"--job-name={job_name}", "--export=NIL", "--no-requeue", f"--time={walltime}")
         holder_req = dataclasses.replace(
@@ -195,6 +206,7 @@ class SlurmLeaseBackend:
             executable="/bin/bash",
             qpu=None,
             extra_directives=(*req.extra_directives, *owned),
+            **({"memory": memory} if memory is not None else {}),
         )
         text = slurm_builder.render_script(work_dir=lease_dir, exec_profile=profile, req=holder_req)
         script = slurm_builder.write_script_file(

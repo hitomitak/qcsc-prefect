@@ -87,12 +87,17 @@ def test_json_round_trip():
     assert FlowParameters.model_validate_json(fp.model_dump_json()) == fp
 
 
-def test_allocation_is_off_by_default_and_needs_one_walker():
+def test_allocation_is_off_by_default_and_takes_the_holder_totals():
     assert FlowParameters(fcidump="x.fcidump").allocation is None
     one = {"walltime": "01:00:00", "step_memory": "300G"}
-    fp = FlowParameters(fcidump="x.fcidump", de_params={"num_walkers": 1}, allocation=one)
+    fp = FlowParameters(fcidump="x.fcidump", allocation=one)  # four walkers by default
     a = fp.allocation
     assert (a.walltime, a.step_memory, a.work_dir) == ("01:00:00", "300G", None)
+    assert (a.holder_gpus, a.holder_cpus, a.holder_memory) == (None, None, None)
+    totals = AllocationParameters(**one, holder_gpus=2, holder_cpus=72, holder_memory="600G")
+    assert (totals.holder_gpus, totals.holder_cpus, totals.holder_memory) == (2, 72, "600G")
+    with pytest.raises(ValidationError, match="holder_gpus"):
+        AllocationParameters(**one, holder_gpus=0)
     assert (a.acquire_timeout_s, a.lease_ttl_s) == (3600.0, 300)
     assert (a.heartbeat_interval_s, a.holder_poll_s, a.poll_interval_s) == (15.0, 10, 5.0)
     fast = AllocationParameters(**one, holder_poll_s=2, poll_interval_s=1.0)
@@ -100,8 +105,6 @@ def test_allocation_is_off_by_default_and_needs_one_walker():
     with pytest.raises(ValidationError, match="under half of lease_ttl_s"):
         AllocationParameters(**one, lease_ttl_s=60, heartbeat_interval_s=30)
     assert FlowParameters.model_validate_json(fp.model_dump_json()) == fp
-    with pytest.raises(ValidationError, match="num_walkers = 1"):
-        FlowParameters(fcidump="x.fcidump", allocation=one)  # four walkers by default
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         AllocationParameters(**one, gpus=2)
     with pytest.raises(ValidationError, match="step_memory"):
