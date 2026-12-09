@@ -92,7 +92,7 @@ parameters = FlowParameters(
 | `walltime` | required | time limit of the holder job; the whole flow must fit in it |
 | `step_memory` | required | `srun --mem` of every solve. The flow checks it against the memory that Slurm allocates to the holder; if Slurm does not report that memory, the holder is released and no solve starts |
 | `holder_gpus` | the solver's | `--gpus-per-node` of the holder. Each solve still takes its own GPU, so this is how many solve at once |
-| `holder_cpus` | the solver's `ompthreads` | `--cpus-per-task` of the holder's one task. Each solve still takes its `ompthreads` |
+| `holder_cpus` | the solver's `ompthreads` | `--cpus-per-task` of the holder, which is then one task (`--ntasks=1`, whatever the HPC profile's tasks). Each solve still takes its `ompthreads` |
 | `holder_memory` | the HPC profile's | `--mem` of the holder. It must hold `step_memory` |
 | `work_dir` | `<solver root_dir>/leases` | the lease directory (`lease.json`, `heartbeat`, `stop`, `holder.slurm`) |
 | `acquire_timeout_s` | 3600 | `sbatch` and the queue together; the holder is cancelled if it has not started after this long |
@@ -147,9 +147,10 @@ and coroutines started with `asyncio.run` see it; processes and other hosts do n
 | `lease.json` cannot be written before `sbatch` | `AllocationError`; nothing is submitted |
 | `sbatch` fails or its answer is lost | The flow looks up the job by its unique name, `qcsc-lease-<lease id>`. If it finds exactly one, it uses that job. Otherwise it raises `AllocationError` and does not submit again; unless `sbatch` answered with an error, the name is written to `unconfirmed` for a manual check |
 | The holder does not start within `acquire_timeout_s` | It is cancelled, and the flow raises `AllocationTimeoutError`. If its end is not confirmed, the error says so, as `unconfirmed` in `lease.json` does |
+| Two solves that run at the same time have the same `work_dir` | The second raises `AllocationConfigError` before it starts a step |
 | The holder cannot be had (any of the three rows above), while other solves wait for it | The solve that submitted the holder raises that error. The waiting solves raise `AllocationLostError`, and none submits again |
 | A solve times out, or its coroutine is cancelled | That step alone is cancelled (`scancel <job>.<step>`), and the other solves go on. If the step has no id yet (it was still waiting in Slurm for a free GPU), or its end is not confirmed, the whole job is cancelled, and the steps of the other solves end with it |
-| The flow fails or is cancelled | The holder is cancelled at once, and its end is confirmed within `cancel_budget_s` (15 s by default, every Slurm command included). A solve that has not started its step by then starts none (`AllocationLostError`), even if Slurm still shows the holder running |
+| The flow fails or is cancelled | The holder is cancelled at once, and its end is confirmed within `cancel_budget_s` (15 s by default, every Slurm command included, and the wait for a close that a solve has begun). If that budget ends first, the flow goes on and says that the end is not confirmed, while the solve's close goes on. A solve that has not started its step by then starts none (`AllocationLostError`), even if Slurm still shows the holder running |
 | `lease.json` or the stop file cannot be written later | The cancel goes on; a release without a stop file cancels the holder |
 | The flow process is killed | The steps end with their `srun`, and the holder ends after `lease_ttl_s` |
 | Too little walltime is left for the next solve | `AllocationExpiringError`; no step is started |

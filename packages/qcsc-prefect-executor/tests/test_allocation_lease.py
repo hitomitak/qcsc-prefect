@@ -963,9 +963,9 @@ def waits(monkeypatch):
     entered: list[threading.Event] = []
     real = lease_mod._wait_event
 
-    async def counted(event):
+    async def counted(event, **kwargs):
         entered.append(event)
-        await real(event)
+        return await real(event, **kwargs)
 
     monkeypatch.setattr(lease_mod, "_wait_event", counted)
     return entered
@@ -1132,7 +1132,7 @@ def test_a_late_sbatch_answer_waits_for_the_close_that_runs(tmp_path, waits):
         return await real_find(name, timeout=timeout)
 
     slurm.find_jobs_by_name = find_jobs_by_name
-    lease = make_lease(tmp_path, slurm, cancel_budget_s=5.0)
+    lease = make_lease(tmp_path, slurm, cancel_budget_s=5.0, step_cancel_timeout_s=5.0)
     outcomes: dict = {}
     solve = _solve_and_keep(lease, prepared(tmp_path, "job0"), outcomes, "job0")
     _wait_for(lambda: slurm.count("sbatch") == 1)
@@ -1226,6 +1226,60 @@ def test_a_holder_lost_under_two_steps_is_closed_once(tmp_path, waits):
     assert lease.state is LeaseState.LOST
 
 
+def test_the_flows_close_waits_for_a_solves_close_only_within_its_budget(tmp_path, waits):
+    # A solve closes the job after the holder ended, and its scancel does not answer. The
+    # flow's close waits for it within cancel_budget_s, then returns.
+    slurm = FakeSlurm()
+    slurm.plans = [{"rc": 143, "state": "CANCELLED", "exit": "0:15", "until": threading.Event()}]
+    real_cancel = slurm.cancel
+    asked: list[str] = []
+    cancel_answer = threading.Event()
+
+    async def cancel(jid, *, timeout=None):
+        asked.append(jid)
+        await asyncio.to_thread(cancel_answer.wait, 10)
+        return await real_cancel(jid, timeout=timeout)
+
+    slurm.cancel = cancel
+    lease = make_lease(tmp_path, slurm, cancel_budget_s=0.3, step_cancel_timeout_s=5.0)
+    outcomes: dict = {}
+    solve = _solve_and_keep(lease, prepared(tmp_path, "job0"), outcomes, "job0")
+    _wait_for(lambda: len(slurm.procs) == 1)
+    slurm.jobs["500"]["state"] = "TIMEOUT"
+    slurm.procs["500.0"].plan["until"].set()
+    _wait_for(lambda: asked == ["500"])  # the solve's close asks scancel
+
+    closer = threading.Thread(target=lambda: asyncio.run(lease.close(failed=True)))
+    closer.start()
+    closer.join(5)
+    assert not closer.is_alive() and not cancel_answer.is_set()  # it did not wait it out
+    assert len(waits) == 1 and lease.state is LeaseState.CLOSING
+    cancel_answer.set()
+    solve.join(10)
+
+    assert isinstance(outcomes["job0"], AllocationLostError)
+    assert len(closings(lease)) == 1 and lease.state is LeaseState.LOST
+
+
+def test_solves_that_run_at_once_in_one_work_dir_are_refused(tmp_path):
+    slurm = FakeSlurm()
+    slurm.plans = [{"until": threading.Event()}]
+    lease = make_lease(tmp_path, slurm, holder_gpus=2)
+    outcomes: dict = {}
+
+    with lease:
+        first = _solve_and_keep(lease, prepared(tmp_path, "job0"), outcomes, "job0")
+        _wait_for(lambda: len(slurm.procs) == 1)
+        with pytest.raises(AllocationConfigError, match="work_dir of its own"):
+            asyncio.run(lease.run(prepared(tmp_path, "job0")))
+        slurm.procs["500.0"].plan["until"].set()
+        first.join(10)
+        again = asyncio.run(lease.run(prepared(tmp_path, "job0")))  # one after the other
+
+    assert outcomes["job0"].exit_status == 0 and again.exit_status == 0
+    assert len(slurm.procs) == 2
+
+
 # ---- the holder's totals ------------------------------------------------------------------
 
 
@@ -1285,6 +1339,23 @@ def test_the_holder_takes_the_totals_given_and_each_step_keeps_its_own(tmp_path,
     (step,) = slurm.procs.values()
     assert {"--gpus-per-node=1", "--cpus-per-task=36", "--mem=300G"} <= set(step.cmd)
     assert {k: record(lease)[k] for k in totals} == totals
+
+
+def test_holder_cpus_make_the_holder_one_task(tmp_path):
+    # The HPC profile asks 4 tasks; --ntasks wins over --ntasks-per-node in Slurm.
+    slurm = FakeSlurm()
+    lease = make_lease(tmp_path, slurm, holder_cpus=72)
+
+    with lease:
+        asyncio.run(lease.run(prepared(tmp_path, req={"ntasks": 4})))
+
+    directives = [
+        line.removeprefix("#SBATCH ")
+        for line in (lease.lease_dir / "holder.slurm").read_text().splitlines()
+        if line.startswith("#SBATCH")
+    ]
+    assert {"--ntasks=1", "--ntasks-per-node=1", "--cpus-per-task=72"} <= set(directives)
+    assert "--ntasks=4" not in directives
 
 
 def test_holder_totals_that_cannot_hold_a_solve_are_refused(tmp_path):

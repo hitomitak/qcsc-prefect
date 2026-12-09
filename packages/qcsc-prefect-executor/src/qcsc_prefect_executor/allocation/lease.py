@@ -199,12 +199,16 @@ def _write_text_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-async def _wait_event(event: threading.Event) -> None:
+async def _wait_event(event: threading.Event, *, deadline: float | None = None) -> bool:
     """Wait for an event of another thread without blocking this event loop, so that a timeout
-    or a cancel of the waiting solve still reaches it."""
+    or a cancel of the waiting solve still reaches it. False if ``deadline`` (a
+    ``time.monotonic()`` value) passed first."""
 
     while not event.is_set():
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
         await asyncio.sleep(EVENT_POLL_S)
+    return True
 
 
 class HPCAllocation:
@@ -223,8 +227,8 @@ class HPCAllocation:
             holder is released and no step starts.
         holder_gpus: ``--gpus-per-node`` of the holder, instead of the solve's. Each solve
             still takes its own GPUs; with more, several solves run at once.
-        holder_cpus: ``--cpus-per-task`` of the holder's one task, instead of the solve's
-            ``ompthreads``.
+        holder_cpus: ``--cpus-per-task`` of the holder, instead of the solve's ``ompthreads``.
+            The holder is then one task (``--ntasks=1``), whatever the HPC profile's tasks.
         holder_memory: ``--mem`` of the holder, instead of the HPC profile's memory. It must
             hold ``step_memory``.
         acquire_timeout_s: How long ``sbatch`` and the queue may take together before the
@@ -320,6 +324,7 @@ class HPCAllocation:
         self._acquire_started = False  # a solve has taken the acquire of the holder
         self._acquired = threading.Event()  # that acquire has ended, by success or not
         self._close_running: threading.Event | None = None  # set when the running close ends
+        self._work_dirs: set[Path] = set()  # of the solves in run(), one solve each
         self._closed = False
         self._seq = 0
         self._token: Token | None = None
@@ -389,23 +394,35 @@ class HPCAllocation:
 
         self._validate(prepared, execution_profile_overrides, submit_env)
         _check_running_retries()
+        work_dir = Path(prepared.work_dir)
         with self._lock:
             if self.state in _ENDED:
                 raise AllocationLostError(f"The allocation is {self.state.value}; no new solve.")
+            if work_dir in self._work_dirs:
+                # step.sh, step.id (the cancel of the step) and the output files are there.
+                raise AllocationConfigError(
+                    f"Another solve of this allocation runs in {work_dir}; each solve that "
+                    "runs at the same time needs a work_dir of its own."
+                )
+            self._work_dirs.add(work_dir)
             acquires = not self._acquire_started
             self._acquire_started = True
-        if acquires:
-            await self._acquire_once(prepared)
-        else:
-            await _wait_event(self._acquired)
+        try:
+            if acquires:
+                await self._acquire_once(prepared)
+            else:
+                await _wait_event(self._acquired)
+                with self._lock:
+                    if self.state is not LeaseState.RUNNING:
+                        raise AllocationLostError(
+                            f"The holder job is not available (the allocation is "
+                            f"{self.state.value}); no step was started."
+                        )
+            await self._check_holder(prepared)
+            return await self._run_step(prepared, timeout_seconds, metrics_artifact_key)
+        finally:
             with self._lock:
-                if self.state is not LeaseState.RUNNING:
-                    raise AllocationLostError(
-                        f"The holder job is not available (the allocation is "
-                        f"{self.state.value}); no step was started."
-                    )
-        await self._check_holder(prepared)
-        return await self._run_step(prepared, timeout_seconds, metrics_artifact_key)
+                self._work_dirs.discard(work_dir)
 
     async def _acquire_once(self, prepared: Any) -> None:
         """The one acquire of the holder, by the first solve. Its end is reported to the other
@@ -911,11 +928,13 @@ class HPCAllocation:
         never skips the cancel. ``force`` closes again a lease that another thread closed
         (a job id that sbatch returned late).
 
-        One close runs at a time. A close that finds another one running waits for it to end;
-        then, unless ``force``, it returns what that close found. ``budget`` starts when this
-        close runs.
+        One close runs at a time. A close that finds another one running waits for it to end,
+        within its own ``budget``; then, unless ``force``, it returns what that close found. If
+        the budget ends first, it returns at once that the end is not confirmed, and leaves the
+        record to the close that runs (``lease.json`` already holds any job id).
         """
 
+        deadline = time.monotonic() + budget
         while True:
             with self._lock:
                 running = self._close_running
@@ -927,8 +946,14 @@ class HPCAllocation:
                     self.state = LeaseState.CLOSING
                     job_id = self.job_id
                     break
-            await _wait_event(running)
-        deadline = time.monotonic() + budget
+            if not await _wait_event(running, deadline=deadline):
+                what = f"{self.job_id or self.job_name}:another close still running"
+                _logger().error(
+                    f"Allocation {self.lease_id}: {reason}; the end of the holder was not "
+                    f"confirmed within {budget} s while another close ran; check with "
+                    f"squeue/sacct (record: {self.lease_dir / LEASE_RECORD})"
+                )
+                return what
         ended: dict[str, str] = {}
         unconfirmed: list[str] = []
         cancelled: list[str] = []

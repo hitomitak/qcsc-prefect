@@ -173,7 +173,8 @@ class SlurmLeaseBackend:
         The holder takes the solver's resource request (nodes, tasks, CPUs, GPUs, the HPC
         profile's partition, account, memory and allowed directives) with the lease's walltime.
         ``gpus``, ``cpus`` and ``memory``, when given, replace ``--gpus-per-node``,
-        ``--cpus-per-task`` and ``--mem``; what is not given stays as the solver asks.
+        ``--cpus-per-task`` and ``--mem``, and ``cpus`` makes the holder one task
+        (``--ntasks=1``, ``--ntasks-per-node=1``); what is not given stays as the solver asks.
         The solver's modules, pre-commands, environment, launcher and arguments are left to the
         steps. The job name, ``--export=NIL``, ``--no-requeue`` and the walltime are also given
         on the command line, and the ``SBATCH_*`` variables of this process are removed, so
@@ -185,10 +186,14 @@ class SlurmLeaseBackend:
         holder.write_text(render_holder_script())
         holder.chmod(0o755)
         totals: dict[str, Any] = {}
+        task_count: dict[str, Any] = {}
         if gpus is not None:
             totals["gpus_per_node"] = gpus
         if cpus is not None:
-            totals["ompthreads"] = cpus
+            # All ``cpus`` in one task: --ntasks (the HPC profile's) would win over
+            # --ntasks-per-node and multiply them.
+            totals.update(ompthreads=cpus, mpiprocs=1)
+            task_count["ntasks"] = 1
         profile = dataclasses.replace(
             exec_profile,
             walltime=walltime,
@@ -207,6 +212,7 @@ class SlurmLeaseBackend:
             qpu=None,
             extra_directives=(*req.extra_directives, *owned),
             **({"memory": memory} if memory is not None else {}),
+            **task_count,
         )
         text = slurm_builder.render_script(work_dir=lease_dir, exec_profile=profile, req=holder_req)
         script = slurm_builder.write_script_file(
