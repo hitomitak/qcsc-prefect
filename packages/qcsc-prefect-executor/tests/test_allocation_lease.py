@@ -1412,10 +1412,20 @@ def _can_bind_a_local_port() -> bool:
         return False
 
 
+@pytest.fixture
+def prefect_api():
+    """A temporary local Prefect API for a flow run, whatever the profile points to (Cloud)."""
+
+    from prefect.testing.utilities import prefect_test_harness
+
+    with prefect_test_harness():
+        yield
+
+
 @pytest.mark.skipif(
     not _can_bind_a_local_port(), reason="runs a flow, which needs a local port for Prefect's API"
 )
-def test_the_lease_reaches_tasks_in_worker_threads(tmp_path):
+def test_the_lease_reaches_tasks_in_worker_threads(tmp_path, prefect_api):
     seen = {}
 
     @task
@@ -1440,7 +1450,7 @@ def test_the_lease_reaches_tasks_in_worker_threads(tmp_path):
 @pytest.mark.skipif(
     not _can_bind_a_local_port(), reason="runs a flow, which needs a local port for Prefect's API"
 )
-def test_walker_tasks_in_worker_threads_share_one_holder(tmp_path, waits):
+def test_walker_tasks_in_worker_threads_share_one_holder(tmp_path, waits, prefect_api):
     slurm = FakeSlurm()
     entered, release = _gate_sbatch(slurm)
     lease = make_lease(tmp_path, slurm, holder_gpus=2)
