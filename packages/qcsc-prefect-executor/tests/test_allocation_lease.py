@@ -1437,6 +1437,37 @@ def test_the_lease_reaches_tasks_in_worker_threads(tmp_path):
     assert current_allocation() is None
 
 
+@pytest.mark.skipif(
+    not _can_bind_a_local_port(), reason="runs a flow, which needs a local port for Prefect's API"
+)
+def test_walker_tasks_in_worker_threads_share_one_holder(tmp_path, waits):
+    slurm = FakeSlurm()
+    entered, release = _gate_sbatch(slurm)
+    lease = make_lease(tmp_path, slurm, holder_gpus=2)
+
+    @task
+    def walker(name: str) -> tuple[str, int]:
+        # As walker_sqd does: a sync task that runs its solve with asyncio.run.
+        result = asyncio.run(current_allocation().run(prepared(tmp_path, name)))
+        return result.job_id, result.exit_status
+
+    @flow(task_runner=ThreadPoolTaskRunner(max_workers=4))
+    def demo() -> list[tuple[str, int]]:
+        with lease:
+            futures = [walker.submit(f"job{i}") for i in range(4)]
+            assert entered.wait(10)  # one walker submits the holder
+            _wait_for(lambda: len(waits) == 3, timeout=10)  # the three others wait for it
+            release.set()
+            return [future.result() for future in futures]
+
+    outcomes = demo()
+
+    assert slurm.count("sbatch") == 1
+    assert sorted(job for job, _ in outcomes) == ["500.0", "500.1", "500.2", "500.3"]
+    assert all(status == 0 for _, status in outcomes)
+    assert lease.state is LeaseState.RELEASED
+
+
 def test_the_poll_interval_is_an_option(tmp_path):
     lease = HPCAllocation(
         hpc_profile_block_name=HPC,
