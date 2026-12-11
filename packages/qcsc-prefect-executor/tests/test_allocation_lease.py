@@ -1226,6 +1226,42 @@ def test_a_holder_lost_under_two_steps_is_closed_once(tmp_path, waits):
     assert lease.state is LeaseState.LOST
 
 
+def test_a_job_id_that_sbatch_returns_after_the_name_lookup_is_still_cancelled(tmp_path):
+    # The flow's close finds no job by its name; sbatch then answers with the job id, and the
+    # late close for that id gives up waiting for the running one. The running close must
+    # cancel the id it now knows, or the holder stays queued.
+    slurm = FakeSlurm()
+    slurm.start_jobs = False  # the holder stays PENDING unless cancelled
+    slurm.submit_gate = threading.Event()
+    real_find = slurm.find_jobs_by_name
+    looked_up, late_close_gave_up = threading.Event(), threading.Event()
+
+    async def find_jobs_by_name(name, *, timeout=None):
+        found = await real_find(name, timeout=timeout)  # [] : sbatch has not answered
+        looked_up.set()
+        await asyncio.to_thread(late_close_gave_up.wait, 10)
+        return found
+
+    slurm.find_jobs_by_name = find_jobs_by_name
+    lease = make_lease(tmp_path, slurm, cancel_budget_s=5.0, step_cancel_timeout_s=0.3)
+    outcomes: dict = {}
+    solve = _solve_and_keep(lease, prepared(tmp_path, "job0"), outcomes, "job0")
+    _wait_for(lambda: slurm.count("sbatch") == 1)
+    closer = threading.Thread(target=lambda: asyncio.run(lease.close(failed=True)))
+    closer.start()
+    assert looked_up.wait(5)
+
+    slurm.submit_gate.set()  # sbatch answers: job 500
+    solve.join(10)  # its close waited 0.3 s for the running one, then gave up
+    assert isinstance(outcomes["job0"], AllocationLostError) and lease.job_id == "500"
+    late_close_gave_up.set()
+    closer.join(10)
+
+    assert slurm.count("scancel", "500") == 1
+    assert slurm.jobs["500"]["state"].startswith("CANCELLED")
+    assert lease.state is LeaseState.RELEASED and record(lease)["unconfirmed"] is None
+
+
 def test_the_flows_close_waits_for_a_solves_close_only_within_its_budget(tmp_path, waits):
     # A solve closes the job after the holder ended, and its scancel does not answer. The
     # flow's close waits for it within cancel_budget_s, then returns.
@@ -1425,44 +1461,21 @@ def prefect_api():
 @pytest.mark.skipif(
     not _can_bind_a_local_port(), reason="runs a flow, which needs a local port for Prefect's API"
 )
-def test_the_lease_reaches_tasks_in_worker_threads(tmp_path, prefect_api):
-    seen = {}
-
-    @task
-    def solve_in_a_thread():
-        async def look():
-            return current_allocation()
-
-        seen["in task"] = asyncio.run(look())
-
-    @flow(task_runner=ThreadPoolTaskRunner(max_workers=2))
-    def demo():
-        with make_lease(tmp_path, FakeSlurm()) as lease:
-            seen["opened"] = lease
-            solve_in_a_thread.submit().result()
-
-    demo()
-
-    assert seen["in task"] is seen["opened"]
-    assert current_allocation() is None
-
-
-@pytest.mark.skipif(
-    not _can_bind_a_local_port(), reason="runs a flow, which needs a local port for Prefect's API"
-)
 def test_walker_tasks_in_worker_threads_share_one_holder(tmp_path, waits, prefect_api):
     slurm = FakeSlurm()
     entered, release = _gate_sbatch(slurm)
     lease = make_lease(tmp_path, slurm, holder_gpus=2)
 
     @task
-    def walker(name: str) -> tuple[str, int]:
-        # As walker_sqd does: a sync task that runs its solve with asyncio.run.
-        result = asyncio.run(current_allocation().run(prepared(tmp_path, name)))
-        return result.job_id, result.exit_status
+    def walker(name: str) -> tuple[str, int, bool]:
+        # As walker_sqd does: a sync task that runs its solve with asyncio.run. The lease
+        # reaches the worker thread through the context variable.
+        seen = current_allocation()
+        result = asyncio.run(seen.run(prepared(tmp_path, name)))
+        return result.job_id, result.exit_status, seen is lease
 
     @flow(task_runner=ThreadPoolTaskRunner(max_workers=4))
-    def demo() -> list[tuple[str, int]]:
+    def demo() -> list[tuple[str, int, bool]]:
         with lease:
             futures = [walker.submit(f"job{i}") for i in range(4)]
             assert entered.wait(10)  # one walker submits the holder
@@ -1473,9 +1486,10 @@ def test_walker_tasks_in_worker_threads_share_one_holder(tmp_path, waits, prefec
     outcomes = demo()
 
     assert slurm.count("sbatch") == 1
-    assert sorted(job for job, _ in outcomes) == ["500.0", "500.1", "500.2", "500.3"]
-    assert all(status == 0 for _, status in outcomes)
+    assert sorted(job for job, _, _ in outcomes) == ["500.0", "500.1", "500.2", "500.3"]
+    assert all(status == 0 and same for _, status, same in outcomes)
     assert lease.state is LeaseState.RELEASED
+    assert current_allocation() is None  # the with block reset the context variable
 
 
 def test_the_poll_interval_is_an_option(tmp_path):

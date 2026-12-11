@@ -26,7 +26,7 @@ Solves may arrive together, each in its own thread and event loop (Prefect's
 ``ThreadPoolTaskRunner``, then ``asyncio.run``). The rules between them:
 
 - the first solve acquires the holder, with one ``sbatch``; it alone reports the end of that
-  attempt (``_acquired``), and only once the lease is RUNNING or has ended;
+  attempt (``_acquire_done``), and only once the lease is RUNNING or has ended;
 - the other solves wait for that report, then go on if the lease is RUNNING, and otherwise
   raise ``AllocationLostError``;
 - one close runs at a time: a close that finds another one running waits for it to end, so
@@ -322,7 +322,8 @@ class HPCAllocation:
         self._lock = threading.Lock()  # state, job id and record contents; held briefly
         self._record_lock = threading.Lock()  # one lease.json write at a time, in order
         self._acquire_started = False  # a solve has taken the acquire of the holder
-        self._acquired = threading.Event()  # that acquire has ended, by success or not
+        self._acquire_done = threading.Event()  # set when that acquire ends, either way;
+        # whether it succeeded is the state's to say
         self._close_running: threading.Event | None = None  # set when the running close ends
         self._work_dirs: set[Path] = set()  # of the solves in run(), one solve each
         self._closed = False
@@ -411,7 +412,7 @@ class HPCAllocation:
             if acquires:
                 await self._acquire_once(prepared)
             else:
-                await _wait_event(self._acquired)
+                await _wait_event(self._acquire_done)
                 with self._lock:
                     if self.state is not LeaseState.RUNNING:
                         raise AllocationLostError(
@@ -444,7 +445,7 @@ class HPCAllocation:
                 )
             raise
         finally:
-            self._acquired.set()
+            self._acquire_done.set()
 
     def _validate(
         self,
@@ -923,7 +924,8 @@ class HPCAllocation:
 
         ``graceful`` first writes the stop file and waits up to ``release_timeout_s`` for the
         holder to end by itself; otherwise, or if that fails, the job is cancelled at once. A
-        job whose id is not known yet is looked up by its unique name. Slurm comes first; the
+        job whose id is not known yet is looked up by its unique name, and an id that sbatch
+        returned meanwhile is cancelled too. Slurm comes first; the
         stop file, the record and the heartbeat are handled so that a failure of one of them
         never skips the cancel. ``force`` closes again a lease that another thread closed
         (a job id that sbatch returned late).
@@ -970,6 +972,12 @@ class HPCAllocation:
                     ids: list[str] | None = [job_id]
                 else:
                     ids = await self.backend.find_jobs(self.job_name, deadline=deadline)
+                    with self._lock:  # sbatch may have answered during the lookup
+                        late_id = self.job_id
+                    if late_id and late_id not in (ids or []):
+                        # The close for that id may give up waiting for this one, so this
+                        # one cancels it, within its own budget.
+                        ids = [*(ids or []), late_id]
                 for jid in ids or []:
                     if await self.backend.cancel(jid, deadline=deadline):
                         cancelled.append(jid)
