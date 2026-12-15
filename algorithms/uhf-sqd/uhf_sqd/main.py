@@ -18,7 +18,11 @@ from prefect.cache_policies import RUN_ID, Inputs
 from prefect.futures import PrefectFutureList
 from prefect.task_runners import ThreadPoolTaskRunner
 from pydantic import BaseModel, Field
-from qcsc_prefect_executor.allocation import hpc_allocation, require_no_retries
+from qcsc_prefect_executor.allocation import (
+    hpc_allocation,
+    hpc_allocation_pool,
+    require_no_retries,
+)
 from qcsc_prefect_sbd import SBDSolverJob
 
 from .data_io import extend_table_artifact
@@ -184,13 +188,14 @@ def uhf_sqd_de(
         n_reps=parameters.circ_params.n_lucj_layers,
     )
 
-    # With [allocation], every solve of the solver block runs inside one allocation of its HPC.
+    # With [allocation], every solve of the solver block runs inside one allocation of its HPC,
+    # or with holders > 1 on whichever of its holders is free.
     lease = nullcontext()
     if parameters.allocation is not None:
         allocation = parameters.allocation
         # A retried trial or walker would solve again in the same allocation.
         require_no_retries(uhf_sqd_de, differential_evolution_trial, walker_sqd)
-        lease = hpc_allocation(
+        settings = dict(
             hpc_profile_block_name=solver.hpc_profile_block_name,
             execution_profile_block_name=solver.execution_profile_block_name,
             work_dir=allocation.work_dir or pathlib.Path(solver.root_dir) / "leases",
@@ -205,6 +210,10 @@ def uhf_sqd_de(
             holder_poll_s=allocation.holder_poll_s,
             poll_interval_s=allocation.poll_interval_s,
         )
+        if allocation.holders > 1:
+            lease = hpc_allocation_pool(holders=allocation.holders, **settings)
+        else:
+            lease = hpc_allocation(**settings)
 
     # Start differential evoluation
     with lease:

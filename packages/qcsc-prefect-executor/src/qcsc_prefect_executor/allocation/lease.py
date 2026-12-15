@@ -55,7 +55,7 @@ from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from qcsc_prefect_adapters.slurm.runtime import (
     SubmitError,
@@ -75,6 +75,9 @@ from qcsc_prefect_executor.allocation.slurm import (
 )
 from qcsc_prefect_executor.job_logs import log_job_stderr
 from qcsc_prefect_executor.slurm.run import SlurmRunResult, truncate_log
+
+if TYPE_CHECKING:
+    from qcsc_prefect_executor.allocation.pool import HPCAllocationPool
 
 LEASE_RECORD = "lease.json"
 HEARTBEAT_FILE = "heartbeat"
@@ -120,11 +123,14 @@ class LeaseState(str, Enum):
 
 
 _ENDED = {LeaseState.CLOSING, LeaseState.RELEASED, LeaseState.LOST, LeaseState.FAILED}
-_CURRENT: ContextVar[HPCAllocation | None] = ContextVar("qcsc_prefect_allocation", default=None)
+_CURRENT: ContextVar[HPCAllocation | HPCAllocationPool | None] = ContextVar(
+    "qcsc_prefect_allocation", default=None
+)
 
 
-def current_allocation() -> HPCAllocation | None:
-    """The lease opened by the innermost ``hpc_allocation`` of this context, if any."""
+def current_allocation() -> HPCAllocation | HPCAllocationPool | None:
+    """The lease (or pool of leases) opened by the innermost ``hpc_allocation`` or
+    ``hpc_allocation_pool`` of this context, if any."""
 
     return _CURRENT.get()
 
@@ -406,24 +412,38 @@ class HPCAllocation:
                     "runs at the same time needs a work_dir of its own."
                 )
             self._work_dirs.add(work_dir)
-            acquires = not self._acquire_started
-            self._acquire_started = True
         try:
-            if acquires:
-                await self._acquire_once(prepared)
-            else:
-                await _wait_event(self._acquire_done)
-                with self._lock:
-                    if self.state is not LeaseState.RUNNING:
-                        raise AllocationLostError(
-                            f"The holder job is not available (the allocation is "
-                            f"{self.state.value}); no step was started."
-                        )
+            await self.acquire(prepared)
             await self._check_holder(prepared)
             return await self._run_step(prepared, timeout_seconds, metrics_artifact_key)
         finally:
             with self._lock:
                 self._work_dirs.discard(work_dir)
+
+    async def acquire(self, prepared: Any) -> None:
+        """Acquire the holder for solves like ``prepared``, or wait for the acquire under way.
+
+        The first caller submits the holder and raises what its acquire raises; the others
+        wait for that acquire to end and raise ``AllocationLostError`` unless the lease is
+        RUNNING. Once the holder runs, it returns at once. ``run()`` calls it; a pool of
+        leases calls it ahead of the solves.
+        """
+
+        with self._lock:
+            if self.state in _ENDED:
+                raise AllocationLostError(f"The allocation is {self.state.value}; no new solve.")
+            acquires = not self._acquire_started
+            self._acquire_started = True
+        if acquires:
+            await self._acquire_once(prepared)
+            return
+        await _wait_event(self._acquire_done)
+        with self._lock:
+            if self.state is not LeaseState.RUNNING:
+                raise AllocationLostError(
+                    f"The holder job is not available (the allocation is "
+                    f"{self.state.value}); no step was started."
+                )
 
     async def _acquire_once(self, prepared: Any) -> None:
         """The one acquire of the holder, by the first solve. Its end is reported to the other
@@ -956,6 +976,9 @@ class HPCAllocation:
                     f"squeue/sacct (record: {self.lease_dir / LEASE_RECORD})"
                 )
                 return what
+        # Only a running holder reads its stop file: one still queued is cancelled at once,
+        # rather than after release_timeout_s.
+        graceful = graceful and was is LeaseState.RUNNING
         ended: dict[str, str] = {}
         unconfirmed: list[str] = []
         cancelled: list[str] = []

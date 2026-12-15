@@ -1,4 +1,5 @@
-"""Run the solves of a flow in one Slurm allocation (opt-in); see :mod:`.lease`."""
+"""Run the solves of a flow in one Slurm allocation, or in a pool of them (opt-in); see
+:mod:`.lease` and :mod:`.pool`."""
 
 from qcsc_prefect_executor.allocation.lease import (
     AllocationConfigError,
@@ -12,6 +13,7 @@ from qcsc_prefect_executor.allocation.lease import (
     hpc_allocation,
     require_no_retries,
 )
+from qcsc_prefect_executor.allocation.pool import HPCAllocationPool, hpc_allocation_pool
 
 __all__ = [
     "AllocationConfigError",
@@ -20,8 +22,10 @@ __all__ = [
     "AllocationLostError",
     "AllocationTimeoutError",
     "HPCAllocation",
+    "HPCAllocationPool",
     "LeaseState",
     "current_allocation",
     "hpc_allocation",
+    "hpc_allocation_pool",
     "require_no_retries",
 ]

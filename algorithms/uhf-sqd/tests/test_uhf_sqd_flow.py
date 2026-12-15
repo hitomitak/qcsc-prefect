@@ -208,7 +208,13 @@ def slurm_solver(monkeypatch, tmp_path):
         finally:
             inside.clear()
 
+    @contextlib.contextmanager
+    def fake_hpc_allocation_pool(*, holders, **kwargs):
+        with fake_hpc_allocation(holders=holders, pool=True, **kwargs):
+            yield
+
     monkeypatch.setattr(main, "hpc_allocation", fake_hpc_allocation)
+    monkeypatch.setattr(main, "hpc_allocation_pool", fake_hpc_allocation_pool)
     return inputs, opened, solved_inside
 
 
@@ -245,6 +251,16 @@ def test_four_walkers_over_two_trials_share_one_lease(flow, monkeypatch, tmp_pat
 
     assert len(inputs) == 8 and solved_inside == [True] * 8
     assert len(opened) == 1 and {k: opened[0][k] for k in totals} == totals
+
+
+def test_with_two_holders_the_solves_run_inside_one_pool(flow, monkeypatch, tmp_path):
+    inputs, opened, solved_inside = slurm_solver(monkeypatch, tmp_path)
+
+    flow(iterations=1, walkers=3, allocation={**ALLOCATION, "holders": 2})
+
+    assert len(inputs) == 3 and solved_inside == [True] * 3
+    assert len(opened) == 1 and (opened[0]["pool"], opened[0]["holders"]) == (True, 2)
+    assert opened[0]["walltime"] == "01:00:00" and opened[0]["holder_gpus"] is None
 
 
 def test_without_an_allocation_no_lease_is_opened(flow, monkeypatch, tmp_path):

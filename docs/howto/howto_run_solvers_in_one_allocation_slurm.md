@@ -7,8 +7,9 @@ a job step.
 
 This first version covers Slurm, with one node and one GPU per solve. Solves that run at the
 same time, such as the walkers of one UHF-SQD trial, share the holder: as many run at once as
-its resources hold, and the others wait in Slurm. The UHF-SQD workflow uses this mode through
-its `allocation` parameter.
+its resources hold, and the others wait in Slurm. A flow can also lease a pool of holders of
+the same size and run each solve on whichever is free (see [Several holders](#several-holders)).
+The UHF-SQD workflow uses this mode through its `allocation` parameter.
 
 ## How it works
 
@@ -50,7 +51,8 @@ The life of one allocation:
    2. It reads `/etc/profile`, which provides `module` and `MODULEPATH`.
    3. It applies the solver profile's modules, pre-commands and environment variables.
 4. **The `with` block ends.** On a normal end, the flow writes a stop file, and the holder ends
-   by itself. If the flow fails or is cancelled, the flow cancels the holder at once.
+   by itself; a holder still in the queue is cancelled at once. If the flow fails or is
+   cancelled, the flow cancels the holder at once.
 5. **A dead login-side process does not hold the allocation for long.** While the lease is open,
    the login node rewrites a heartbeat file. If that file stops changing for `lease_ttl_s`
    seconds, the holder ends itself, for example after the flow process was killed.
@@ -94,6 +96,7 @@ parameters = FlowParameters(
 | `holder_gpus` | the solver's | `--gpus-per-node` of the holder. Each solve still takes its own GPU, so this is how many solve at once |
 | `holder_cpus` | the solver's `ompthreads` | `--cpus-per-task` of the holder, which is then one task (`--ntasks=1`, whatever the HPC profile's tasks). Each solve still takes its `ompthreads` |
 | `holder_memory` | the HPC profile's | `--mem` of the holder. It must hold `step_memory` |
+| `holders` | 1 | holder jobs of that size. Above 1, each holder runs one solve at a time (`holder_gpus` unset or 1), and a solve takes whichever holder is free; see [Several holders](#several-holders) |
 | `work_dir` | `<solver root_dir>/leases` | the lease directory (`lease.json`, `heartbeat`, `stop`, `holder.slurm`) |
 | `acquire_timeout_s` | 3600 | `sbatch` and the queue together; the holder is cancelled if it has not started after this long |
 | `lease_ttl_s` | 300 | the holder ends itself when the heartbeat has not changed for this long |
@@ -138,6 +141,47 @@ with hpc_allocation(
 
 The lease is passed through a context variable. Tasks submitted to a `ThreadPoolTaskRunner`
 and coroutines started with `asyncio.run` see it; processes and other hosts do not.
+
+## Several holders
+
+`hpc_allocation_pool(holders=N, ...)` takes the arguments of `hpc_allocation` and leases `N`
+holder jobs of the same size, one solve at a time each. When the queue is busy, a job of
+several nodes can wait much longer than one-node jobs, and with a pool the solves start as soon
+as the first holder runs. On ROQUO on 2026-12-15, in the two busy rounds of six, a one-node job
+waited 334 s and 540 s, and a two-node job 777 s and 1616 s; the longer of the two came during a
+maintenance that drained 21 nodes. In the quiet rounds, all of them started within seconds.
+
+```python
+from qcsc_prefect_executor.allocation import hpc_allocation_pool
+
+with hpc_allocation_pool(
+    holders=2,
+    hpc_profile_block_name="hpc-roquo-gpu-sbd-uhf",
+    execution_profile_block_name="exec-sbd-uhf-roquo-gpu",
+    work_dir="/path/on/shared/fs/leases",
+    walltime="01:00:00",
+    step_memory="300G",
+):
+    ...  # each solve of this block pair runs on a free holder of the pool
+```
+
+From UHF-SQD, set `holders` in `allocation`, for example
+`{"walltime": "01:00:00", "step_memory": "300G", "holders": 2}`.
+
+- **The holders are submitted at the first solve**, all of them, each acquired in a thread of
+  its own. No solve waits for a particular holder.
+- **A solve takes a free holder.** It takes the first holder that runs and is not busy, with its
+  `work_dir`, under one lock, so no holder runs two solves and no two solves share a `work_dir`.
+  When no holder is free, the solve waits in the flow; this wait is not part of its
+  `timeout_seconds`, which counts from the start of its step.
+- **A holder that cannot be acquired fails the flow.** The solves that wait, and those that
+  come later, raise `AllocationLostError`; a solve already running on another holder finishes.
+  If no solve was left to raise it, the end of the `with` block raises `AllocationError`.
+- **At the end of the block**, every holder is closed as one lease is. A holder still in the
+  queue is cancelled at once, and that is not a failure: a flow whose solves all ran on the
+  first holder ends normally.
+
+Each holder has its own lease directory and record (`lease.json`).
 
 ## When something goes wrong
 
