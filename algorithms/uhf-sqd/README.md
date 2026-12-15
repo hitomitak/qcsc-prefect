@@ -125,7 +125,7 @@ The defaults are the source's.
 | `reference.cache_read`, `ccsd_max_cycle`, `ccsd_restarts` | True, 50, 10 | cache reuse and UCCSD runs |
 | `checkpoint_dir` | None | recovery checkpoints, one file per trial and walker; see [Checkpoints](#checkpoints) |
 | `solver_block_ref` | `sbd_solver_job/sbd-uhf-solver` | must have `integrals="unrestricted"`; checked at the flow start |
-| `allocation` | None | `walltime` and `step_memory`: run every solve of a Slurm solver block as a step of one allocation, with one walker; see [Solves in one Slurm allocation](../../docs/howto/howto_run_solvers_in_one_allocation_slurm.md) |
+| `allocation` | None | `walltime`, `step_memory`, and optionally `holder_gpus`, `holder_cpus` and `holder_memory`: run every solve of a Slurm solver block as a step of one allocation, which the walkers share; see [Solves in one Slurm allocation](../../docs/howto/howto_run_solvers_in_one_allocation_slurm.md) |
 
 Unknown keys are rejected.
 

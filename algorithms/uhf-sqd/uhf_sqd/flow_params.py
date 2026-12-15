@@ -248,8 +248,9 @@ class AllocationParameters(BaseModel):
     """Run the solves of the flow as steps of one Slurm allocation (opt-in).
 
     The solver block stays a Slurm block; one holder job is submitted for the flow, and each
-    solve runs in it as an ``srun --jobid`` step instead of its own ``sbatch`` job. First
-    version: one node, one GPU, one walker, and no Prefect retries.
+    solve runs in it as an ``srun --jobid`` step instead of its own ``sbatch`` job. The walkers
+    share the holder: as many solves run at once as its totals hold, and the others wait in
+    Slurm. One node and one GPU per solve, and no Prefect retries.
     """
 
     model_config = _STRICT
@@ -265,6 +266,29 @@ class AllocationParameters(BaseModel):
             "memory that Slurm allocates to the holder job."
         ),
         title="Memory per Solve",
+        min_length=1,
+    )
+    holder_gpus: int | None = Field(
+        default=None,
+        description=(
+            "GPUs of the holder job (--gpus-per-node). Unset: the solver's own, one solve at a "
+            "time."
+        ),
+        title="Holder GPUs",
+        ge=1,
+    )
+    holder_cpus: int | None = Field(
+        default=None,
+        description="CPUs of the holder job (--cpus-per-task). Unset: the solver's ompthreads.",
+        title="Holder CPUs",
+        ge=1,
+    )
+    holder_memory: str | None = Field(
+        default=None,
+        description=(
+            "Memory of the holder job (--mem), for example '600G'. Unset: the HPC profile's memory."
+        ),
+        title="Holder Memory",
         min_length=1,
     )
     work_dir: str | None = Field(
@@ -442,12 +466,3 @@ class FlowParameters(BaseModel):
         ),
         title="One Allocation for the Solves",
     )
-
-    @model_validator(mode="after")
-    def _one_walker_in_an_allocation(self) -> "FlowParameters":
-        if self.allocation is not None and self.de_params.num_walkers != 1:
-            raise ValueError(
-                "allocation runs one solve at a time: set de_params.num_walkers = 1 "
-                f"(got {self.de_params.num_walkers})."
-            )
-        return self

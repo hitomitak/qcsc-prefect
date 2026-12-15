@@ -22,8 +22,20 @@ Slurm comes first: a failure to write ``lease.json`` or the stop file never keep
 being cancelled. The only write that must succeed is the first record, before ``sbatch``,
 which holds the job's unique name.
 
-MVP scope: Slurm, one node, one GPU, one task, solves one at a time (a second solve while one
-runs is rejected), and no Prefect retries of the solver task or the flow.
+Solves may arrive together, each in its own thread and event loop (Prefect's
+``ThreadPoolTaskRunner``, then ``asyncio.run``). The rules between them:
+
+- the first solve acquires the holder, with one ``sbatch``; it alone reports the end of that
+  attempt (``_acquire_done``), and only once the lease is RUNNING or has ended;
+- the other solves wait for that report, then go on if the lease is RUNNING, and otherwise
+  raise ``AllocationLostError``;
+- one close runs at a time: a close that finds another one running waits for it to end, so
+  ``lease.json`` gets each close's final state in turn;
+- the steps share the holder; when it has no free resources, ``srun`` waits in Slurm.
+
+Scope: Slurm, one node, one GPU and one task per solve, and no Prefect retries of the solver
+task or the flow. The holder's totals (``holder_gpus``, ``holder_cpus``, ``holder_memory``)
+decide how many solves run at once.
 """
 
 from __future__ import annotations
@@ -72,6 +84,9 @@ STARTED_FILE = "started"
 # Room left in the allocation after a step's own time limit, for launch and accounting.
 WALLTIME_MARGIN_S = 60
 
+# How often a solve looks at an event set by another thread (whose event loop it cannot share).
+EVENT_POLL_S = 0.05
+
 
 class AllocationError(RuntimeError):
     """The allocation could not be obtained or used."""
@@ -91,10 +106,6 @@ class AllocationLostError(AllocationError):
 
 class AllocationExpiringError(AllocationError):
     """The allocation has too little time left for the next solve's time limit."""
-
-
-class AllocationBusyError(AllocationError):
-    """A solve was started while another solve of the same lease was running."""
 
 
 class LeaseState(str, Enum):
@@ -188,19 +199,38 @@ def _write_text_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+async def _wait_event(event: threading.Event, *, deadline: float | None = None) -> bool:
+    """Wait for an event of another thread without blocking this event loop, so that a timeout
+    or a cancel of the waiting solve still reaches it. False if ``deadline`` (a
+    ``time.monotonic()`` value) passed first."""
+
+    while not event.is_set():
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(EVENT_POLL_S)
+    return True
+
+
 class HPCAllocation:
     """One holder job, lent to the solves of one block pair. Use as ``with`` or ``async with``.
 
     Args:
         hpc_profile_block_name: ``HPCProfileBlock`` of the solves to serve (Slurm target).
         execution_profile_block_name: ``ExecutionProfileBlock`` of the solves to serve. The
-            holder takes its resource request (nodes, tasks, CPUs, GPUs) with ``walltime``.
+            holder takes its resource request (nodes, tasks, CPUs, GPUs) with ``walltime``,
+            except for the holder totals that are given.
         work_dir: Directory for the lease (``<work_dir>/<lease id>/``), on a file system that
             the login node and the compute nodes both see.
         walltime: Time limit of the holder job, ``HH:MM:SS``.
         step_memory: ``--mem`` of every step, for example ``"300G"``. It must fit in the memory
             that Slurm allocates to the holder; if Slurm does not report that memory, the
             holder is released and no step starts.
+        holder_gpus: ``--gpus-per-node`` of the holder, instead of the solve's. Each solve
+            still takes its own GPUs; with more, several solves run at once.
+        holder_cpus: ``--cpus-per-task`` of the holder, instead of the solve's ``ompthreads``.
+            The holder is then one task (``--ntasks=1``), whatever the HPC profile's tasks.
+        holder_memory: ``--mem`` of the holder, instead of the HPC profile's memory. It must
+            hold ``step_memory``.
         acquire_timeout_s: How long ``sbatch`` and the queue may take together before the
             holder is cancelled.
         lease_ttl_s: The holder ends itself when the heartbeat has not changed for this long.
@@ -226,6 +256,9 @@ class HPCAllocation:
         work_dir: str | Path,
         walltime: str,
         step_memory: str,
+        holder_gpus: int | None = None,
+        holder_cpus: int | None = None,
+        holder_memory: str | None = None,
         acquire_timeout_s: float = 3600.0,
         lease_ttl_s: int = 300,
         heartbeat_interval_s: float = 15.0,
@@ -248,11 +281,27 @@ class HPCAllocation:
             )
         if heartbeat_interval_s * 2 >= lease_ttl_s:
             raise AllocationConfigError("lease_ttl_s must be more than twice heartbeat_interval_s")
+        for name, count in (("holder_gpus", holder_gpus), ("holder_cpus", holder_cpus)):
+            if count is not None and count < 1:
+                raise AllocationConfigError(f"{name} must be at least 1: {count!r}")
+        if holder_memory is not None:
+            have = parse_slurm_memory(holder_memory)
+            if have is None:
+                raise AllocationConfigError(
+                    f"holder_memory must be a Slurm size such as 600G: {holder_memory!r}"
+                )
+            if parse_slurm_memory(step_memory) > have:
+                raise AllocationConfigError(
+                    f"step_memory={step_memory} exceeds holder_memory={holder_memory}"
+                )
         self.hpc_profile_block_name = hpc_profile_block_name
         self.execution_profile_block_name = execution_profile_block_name
         self.work_dir = Path(work_dir).expanduser().resolve()
         self.walltime = walltime
         self.step_memory = step_memory
+        self.holder_gpus = holder_gpus
+        self.holder_cpus = holder_cpus
+        self.holder_memory = holder_memory
         self.acquire_timeout_s = acquire_timeout_s
         self.lease_ttl_s = int(lease_ttl_s)
         self.heartbeat_interval_s = heartbeat_interval_s
@@ -272,7 +321,11 @@ class HPCAllocation:
         self.steps: list[dict[str, Any]] = []
         self._lock = threading.Lock()  # state, job id and record contents; held briefly
         self._record_lock = threading.Lock()  # one lease.json write at a time, in order
-        self._busy = False
+        self._acquire_started = False  # a solve has taken the acquire of the holder
+        self._acquire_done = threading.Event()  # set when that acquire ends, either way;
+        # whether it succeeded is the state's to say
+        self._close_running: threading.Event | None = None  # set when the running close ends
+        self._work_dirs: set[Path] = set()  # of the solves in run(), one solve each
         self._closed = False
         self._seq = 0
         self._token: Token | None = None
@@ -342,23 +395,57 @@ class HPCAllocation:
 
         self._validate(prepared, execution_profile_overrides, submit_env)
         _check_running_retries()
+        work_dir = Path(prepared.work_dir)
         with self._lock:
-            if self._busy:
-                raise AllocationBusyError(
-                    "Another solve of this allocation is running; the MVP lease runs one at a "
-                    "time (one walker)."
-                )
             if self.state in _ENDED:
                 raise AllocationLostError(f"The allocation is {self.state.value}; no new solve.")
-            self._busy = True
+            if work_dir in self._work_dirs:
+                # step.sh, step.id (the cancel of the step) and the output files are there.
+                raise AllocationConfigError(
+                    f"Another solve of this allocation runs in {work_dir}; each solve that "
+                    "runs at the same time needs a work_dir of its own."
+                )
+            self._work_dirs.add(work_dir)
+            acquires = not self._acquire_started
+            self._acquire_started = True
         try:
-            if self.state is LeaseState.IDLE:
-                await self._acquire(prepared)
+            if acquires:
+                await self._acquire_once(prepared)
+            else:
+                await _wait_event(self._acquire_done)
+                with self._lock:
+                    if self.state is not LeaseState.RUNNING:
+                        raise AllocationLostError(
+                            f"The holder job is not available (the allocation is "
+                            f"{self.state.value}); no step was started."
+                        )
             await self._check_holder(prepared)
             return await self._run_step(prepared, timeout_seconds, metrics_artifact_key)
         finally:
             with self._lock:
-                self._busy = False
+                self._work_dirs.discard(work_dir)
+
+    async def _acquire_once(self, prepared: Any) -> None:
+        """The one acquire of the holder, by the first solve. Its end is reported to the other
+        solves only once the lease is RUNNING or has ended, so that they need nothing else."""
+
+        try:
+            await self._acquire(prepared)
+        except BaseException:
+            # A cancel or an unexpected error can leave a submitted or queued holder that no
+            # solve will use: end it before the others learn that the acquire is over.
+            with self._lock:
+                unended = self.state not in _ENDED
+            if unended:
+                await self._close_job(
+                    graceful=False,
+                    reason="the holder job was not acquired",
+                    final=LeaseState.FAILED,
+                    budget=self.step_cancel_timeout_s,
+                )
+            raise
+        finally:
+            self._acquire_done.set()
 
     def _validate(
         self,
@@ -386,6 +473,8 @@ class HPCAllocation:
             problems.append(f"gpus_per_node={p.gpus_per_node} (the MVP takes 1)")
         if (p.mpiprocs or 1) != 1:
             problems.append(f"mpiprocs={p.mpiprocs} (the MVP takes 1)")
+        if self.holder_cpus is not None and (p.ompthreads or 1) > self.holder_cpus:
+            problems.append(f"ompthreads={p.ompthreads} exceeds holder_cpus={self.holder_cpus}")
         if p.launcher not in ("srun", "single"):
             problems.append(f"launcher={p.launcher!r} (srun or single)")
         bad = disallowed_step_options(p.mpi_options)
@@ -420,6 +509,9 @@ class HPCAllocation:
             "state": LeaseState.SUBMITTING.value,
             "walltime": self.walltime,
             "step_memory": self.step_memory,
+            "holder_gpus": self.holder_gpus,
+            "holder_cpus": self.holder_cpus,
+            "holder_memory": self.holder_memory,
             "created_at": _now(),
             "events": [],
             "unconfirmed": None,
@@ -456,6 +548,9 @@ class HPCAllocation:
                 ttl_seconds=self.lease_ttl_s,
                 poll_seconds=self.holder_poll_s,
                 deadline=deadline,
+                gpus=self.holder_gpus,
+                cpus=self.holder_cpus,
+                memory=self.holder_memory,
             )
         except SubmitError as exc:
             job_id = await self._recover_lost_submit(exc, deadline)
@@ -622,8 +717,9 @@ class HPCAllocation:
         self, prepared: Any, timeout_seconds: float | None, metrics_artifact_key: str
     ) -> SlurmRunResult:
         assert self.job_id is not None
-        self._seq += 1
-        step_name = f"{self.job_name}-{self._seq}"
+        with self._lock:  # a unique name: the step's accounting record is found by it
+            self._seq += 1
+            step_name = f"{self.job_name}-{self._seq}"
         try:
             outcome = await self.backend.run_step(
                 job_id=self.job_id,
@@ -638,8 +734,9 @@ class HPCAllocation:
                 before_launch=self._admit_step,
             )
         except StepCancelUnconfirmed as exc:
-            # The step alone could not be stopped for sure: end the whole job (one slot, so
-            # nothing else runs in it).
+            # The step alone could not be stopped for sure, or had not started yet (no step
+            # id while srun waited for resources): end the whole job, and with it the steps
+            # of the other solves.
             await self._close_job(
                 graceful=False,
                 reason=str(exc),
@@ -827,19 +924,38 @@ class HPCAllocation:
 
         ``graceful`` first writes the stop file and waits up to ``release_timeout_s`` for the
         holder to end by itself; otherwise, or if that fails, the job is cancelled at once. A
-        job whose id is not known yet is looked up by its unique name. Slurm comes first; the
+        job whose id is not known yet is looked up by its unique name, and an id that sbatch
+        returned meanwhile is cancelled too. Slurm comes first; the
         stop file, the record and the heartbeat are handled so that a failure of one of them
         never skips the cancel. ``force`` closes again a lease that another thread closed
         (a job id that sbatch returned late).
+
+        One close runs at a time. A close that finds another one running waits for it to end,
+        within its own ``budget``; then, unless ``force``, it returns what that close found. If
+        the budget ends first, it returns at once that the end is not confirmed, and leaves the
+        record to the close that runs (``lease.json`` already holds any job id).
         """
 
         deadline = time.monotonic() + budget
-        with self._lock:
-            if self._closed and not force:
-                return self._end_unconfirmed
-            was = self.state
-            self.state = LeaseState.CLOSING
-            job_id = self.job_id
+        while True:
+            with self._lock:
+                running = self._close_running
+                if running is None:
+                    if self._closed and not force:
+                        return self._end_unconfirmed
+                    running = self._close_running = threading.Event()
+                    was = self.state
+                    self.state = LeaseState.CLOSING
+                    job_id = self.job_id
+                    break
+            if not await _wait_event(running, deadline=deadline):
+                what = f"{self.job_id or self.job_name}:another close still running"
+                _logger().error(
+                    f"Allocation {self.lease_id}: {reason}; the end of the holder was not "
+                    f"confirmed within {budget} s while another close ran; check with "
+                    f"squeue/sacct (record: {self.lease_dir / LEASE_RECORD})"
+                )
+                return what
         ended: dict[str, str] = {}
         unconfirmed: list[str] = []
         cancelled: list[str] = []
@@ -856,6 +972,12 @@ class HPCAllocation:
                     ids: list[str] | None = [job_id]
                 else:
                     ids = await self.backend.find_jobs(self.job_name, deadline=deadline)
+                    with self._lock:  # sbatch may have answered during the lookup
+                        late_id = self.job_id
+                    if late_id and late_id not in (ids or []):
+                        # The close for that id may give up waiting for this one, so this
+                        # one cancels it, within its own budget.
+                        ids = [*(ids or []), late_id]
                 for jid in ids or []:
                     if await self.backend.cancel(jid, deadline=deadline):
                         cancelled.append(jid)
@@ -870,34 +992,41 @@ class HPCAllocation:
                 name_only = not ids and (ids is None or was is LeaseState.SUBMITTING)
             finished = True
         finally:
-            self._stop_heartbeat()
-            what = ",".join(unconfirmed) if unconfirmed else None
-            if what is None and not finished and job_id not in ended:
-                what = f"{job_id or self.job_name}:close interrupted"
-            not_ended = what or (
-                f"job id not known, job name {self.job_name}" if name_only else None
-            )
-            with self._lock:
-                self.state = final
-                self._closed = True
-                self._end_unconfirmed = not_ended
-            self._event(
-                "closed",
-                reason=reason,
-                graceful=graceful,
-                final=final.value,
-                cancelled=cancelled,
-                ended=ended,
-            )
-            if not_ended is not None:
-                self._mark_unconfirmed(
-                    f"{reason}; end not confirmed" if what else f"{reason}; job id not known",
-                    what,
+            try:
+                self._stop_heartbeat()
+                what = ",".join(unconfirmed) if unconfirmed else None
+                if what is None and not finished and job_id not in ended:
+                    what = f"{job_id or self.job_name}:close interrupted"
+                not_ended = what or (
+                    f"job id not known, job name {self.job_name}" if name_only else None
                 )
-                _logger().error(
-                    f"Allocation {self.lease_id}: end of {what or self.job_name} not confirmed; "
-                    f"check with squeue/sacct (record: {self.lease_dir / LEASE_RECORD})"
+                with self._lock:
+                    self.state = final
+                    self._closed = True
+                    self._end_unconfirmed = not_ended
+                self._event(
+                    "closed",
+                    reason=reason,
+                    graceful=graceful,
+                    final=final.value,
+                    cancelled=cancelled,
+                    ended=ended,
                 )
+                if not_ended is not None:
+                    self._mark_unconfirmed(
+                        f"{reason}; end not confirmed" if what else f"{reason}; job id not known",
+                        what,
+                    )
+                    _logger().error(
+                        f"Allocation {self.lease_id}: end of {what or self.job_name} not "
+                        f"confirmed; check with squeue/sacct (record: "
+                        f"{self.lease_dir / LEASE_RECORD})"
+                    )
+            finally:
+                # Only now may the next close run: this one's final state is in the record.
+                with self._lock:
+                    self._close_running = None
+                running.set()
         return not_ended
 
     def _touch_stop(self) -> bool:

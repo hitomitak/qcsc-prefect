@@ -225,6 +225,9 @@ def test_with_an_allocation_every_solve_runs_inside_one_lease(flow, monkeypatch,
             "work_dir": tmp_path / "work" / "leases",
             "walltime": "01:00:00",
             "step_memory": "300G",
+            "holder_gpus": None,
+            "holder_cpus": None,
+            "holder_memory": None,
             "acquire_timeout_s": 3600.0,
             "lease_ttl_s": 300,
             "heartbeat_interval_s": 15.0,
@@ -232,6 +235,16 @@ def test_with_an_allocation_every_solve_runs_inside_one_lease(flow, monkeypatch,
             "poll_interval_s": 5.0,
         }
     ]
+
+
+def test_four_walkers_over_two_trials_share_one_lease(flow, monkeypatch, tmp_path):
+    inputs, opened, solved_inside = slurm_solver(monkeypatch, tmp_path)
+    totals = {"holder_gpus": 2, "holder_cpus": 72, "holder_memory": "600G"}
+
+    flow(iterations=2, walkers=4, allocation={**ALLOCATION, **totals})
+
+    assert len(inputs) == 8 and solved_inside == [True] * 8
+    assert len(opened) == 1 and {k: opened[0][k] for k in totals} == totals
 
 
 def test_without_an_allocation_no_lease_is_opened(flow, monkeypatch, tmp_path):

@@ -5,8 +5,10 @@ per solve, because each solve's input depends on the previous result. This page 
 opt-in mode that queues only once. The flow leases one allocation, and each solve runs in it as
 a job step.
 
-This is the first version. It covers Slurm, one node, one GPU and one solve at a time. The
-UHF-SQD workflow uses it through its `allocation` parameter.
+This first version covers Slurm, with one node and one GPU per solve. Solves that run at the
+same time, such as the walkers of one UHF-SQD trial, share the holder: as many run at once as
+its resources hold, and the others wait in Slurm. The UHF-SQD workflow uses this mode through
+its `allocation` parameter.
 
 ## How it works
 
@@ -23,8 +25,10 @@ The life of one allocation:
    the first solve of the solver blocks arrives, not before. This avoids holding the
    allocation during the reference and sampling stages.
 2. **The holder only waits.** It takes the solver's resources (nodes, tasks, CPUs, GPUs, plus
-   the HPC profile's partition, account and memory) with the allocation's walltime. It loads no
-   modules. Its job name, `--export=NIL`, `--no-requeue` and walltime are also given on the
+   the HPC profile's partition, account and memory) with the allocation's walltime. The holder
+   totals `holder_gpus`, `holder_cpus` and `holder_memory`, when they are given, replace
+   `--gpus-per-node`, `--cpus-per-task` and `--mem`; the holder script is otherwise the same.
+   It loads no modules. Its job name, `--export=NIL`, `--no-requeue` and walltime are also given on the
    `sbatch` command line, and the login node's `SBATCH_*` variables are removed for that
    command: Slurm lets them override a script's directives.
 3. **Each solve is a step launched from the login node:**
@@ -33,6 +37,10 @@ The life of one allocation:
    srun --jobid=<holder> --exact … --mem=<step_memory> --time=<the solver's walltime>
         --export=NONE /bin/bash step.sh <solver arguments>
    ```
+
+   `--exact` gives each step only the CPUs, GPUs and memory it asks for, so steps that run at
+   the same time do not share them. When the holder has no free GPU, `srun` waits in Slurm
+   until a step ends.
 
    No login-node variable reaches the step (`--export=NONE`), and `srun` itself starts without
    the login node's `SLURM_*` and `SRUN_*` variables, except `SLURM_CONF` and
@@ -60,16 +68,22 @@ the release for more than `artifact_timeout_s`.
 ## Use it from UHF-SQD
 
 Keep the ROQUO solver blocks of Step 7 in the
-[UHF-SQD tutorial](../tutorials/run_uhf_sqd_closed_loop_workflow.md). Add `allocation` to the
-flow parameters, with one walker:
+[UHF-SQD tutorial](../tutorials/run_uhf_sqd_closed_loop_workflow.md), one GPU per solve. Add
+`allocation` to the flow parameters. Here, a holder of two GPUs serves four walkers: two solve
+at a time, and the other two wait in Slurm for a free GPU.
 
 ```python
 parameters = FlowParameters(
     fcidump="algorithms/uhf-sqd/data/fcidump_NH2_STO3G.txt",
     solver_block_ref="sbd_solver_job/sbd-uhf-solver-roquo-gpu",
-    de_params={"num_walkers": 1, "iterations": 1},
-    n_recovery_steps=2,
-    allocation={"walltime": "01:00:00", "step_memory": "300G"},
+    de_params={"num_walkers": 4, "iterations": 3},
+    allocation={
+        "walltime": "01:00:00",
+        "step_memory": "300G",
+        "holder_gpus": 2,
+        "holder_cpus": 72,
+        "holder_memory": "600G",
+    },
 )
 ```
 
@@ -77,6 +91,9 @@ parameters = FlowParameters(
 | --- | --- | --- |
 | `walltime` | required | time limit of the holder job; the whole flow must fit in it |
 | `step_memory` | required | `srun --mem` of every solve. The flow checks it against the memory that Slurm allocates to the holder; if Slurm does not report that memory, the holder is released and no solve starts |
+| `holder_gpus` | the solver's | `--gpus-per-node` of the holder. Each solve still takes its own GPU, so this is how many solve at once |
+| `holder_cpus` | the solver's `ompthreads` | `--cpus-per-task` of the holder, which is then one task (`--ntasks=1`, whatever the HPC profile's tasks). Each solve still takes its `ompthreads` |
+| `holder_memory` | the HPC profile's | `--mem` of the holder. It must hold `step_memory` |
 | `work_dir` | `<solver root_dir>/leases` | the lease directory (`lease.json`, `heartbeat`, `stop`, `holder.slurm`) |
 | `acquire_timeout_s` | 3600 | `sbatch` and the queue together; the holder is cancelled if it has not started after this long |
 | `lease_ttl_s` | 300 | the holder ends itself when the heartbeat has not changed for this long |
@@ -87,9 +104,13 @@ parameters = FlowParameters(
 The defaults suit long, queued runs. For short runs, where a few seconds of fixed cost per flow
 matter, set for example `holder_poll_s=2` and `poll_interval_s=1`.
 
+On ROQUO, give the holder all three totals. The site resizes a one-GPU job to a quarter node
+(36 cores, 400000 MB), and of the three, the flow checks only the memory against what the
+holder gets.
+
 The flow refuses the following settings before any job is submitted:
 
-- `num_walkers` other than 1;
+- holder totals that cannot hold one solve;
 - Prefect retries on the flow, `differential_evolution_trial`, `walker_sqd` or the solver task;
 - in the solver blocks:
   - more than one node, GPU or task;
@@ -126,15 +147,23 @@ and coroutines started with `asyncio.run` see it; processes and other hosts do n
 | `lease.json` cannot be written before `sbatch` | `AllocationError`; nothing is submitted |
 | `sbatch` fails or its answer is lost | The flow looks up the job by its unique name, `qcsc-lease-<lease id>`. If it finds exactly one, it uses that job. Otherwise it raises `AllocationError` and does not submit again; unless `sbatch` answered with an error, the name is written to `unconfirmed` for a manual check |
 | The holder does not start within `acquire_timeout_s` | It is cancelled, and the flow raises `AllocationTimeoutError`. If its end is not confirmed, the error says so, as `unconfirmed` in `lease.json` does |
-| A solve times out, or its coroutine is cancelled | That step alone is cancelled (`scancel <job>.<step>`). If the step has no id yet, or its end is not confirmed, the whole job is cancelled |
-| The flow fails or is cancelled | The holder is cancelled at once, and its end is confirmed within `cancel_budget_s` (15 s by default, every Slurm command included). A solve that has not started its step by then starts none (`AllocationLostError`), even if Slurm still shows the holder running |
+| Two solves that run at the same time have the same `work_dir` | The second raises `AllocationConfigError` before it starts a step |
+| The holder cannot be had (any of the three rows above), while other solves wait for it | The solve that submitted the holder raises that error. The waiting solves raise `AllocationLostError`, and none submits again |
+| A solve times out, or its coroutine is cancelled | That step alone is cancelled (`scancel <job>.<step>`), and the other solves go on. If the step has no id yet (it was still waiting in Slurm for a free GPU), or its end is not confirmed, the whole job is cancelled, and the steps of the other solves end with it |
+| The flow fails or is cancelled | The holder is cancelled at once, and its end is confirmed within `cancel_budget_s` (15 s by default, every Slurm command included, and the wait for a close that a solve has begun). If that budget ends first, the flow goes on and says that the end is not confirmed, while the solve's close goes on. A solve that has not started its step by then starts none (`AllocationLostError`), even if Slurm still shows the holder running |
 | `lease.json` or the stop file cannot be written later | The cancel goes on; a release without a stop file cancels the holder |
 | The flow process is killed | The steps end with their `srun`, and the holder ends after `lease_ttl_s` |
 | Too little walltime is left for the next solve | `AllocationExpiringError`; no step is started |
 | The holder ends during a solve | `AllocationLostError` |
 | Slurm does not answer | Nothing is taken as success. What could not be confirmed is written to `unconfirmed` in `lease.json` |
 
-A solve started while another one runs raises `AllocationBusyError`.
+A solve's `timeout_seconds` counts from the start of its `srun`, so it includes the wait for
+a free GPU, as it includes the queue wait of one job per solve.
+
+In UHF-SQD, one failed solve fails its walker, and the trial collects its walkers' results
+with `PrefectFutureList.result()`, which raises at the first failure. The flow then leaves the
+allocation, which cancels the holder, and the walkers still solving end with
+`AllocationLostError`.
 
 Prefect enforces a cancel from the UI only for flows run by a worker or by `serve()`. A flow
 started with `python flow.py` does not see it. Ctrl-C works in both cases.
