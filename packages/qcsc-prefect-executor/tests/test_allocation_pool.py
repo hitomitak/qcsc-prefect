@@ -162,6 +162,7 @@ def test_a_failed_acquire_fails_the_flow(tmp_path, solves_wait):
         for key in ("job1", "job2"):
             assert isinstance(outcomes[key], AllocationLostError), outcomes[key]
             assert b.job_name in str(outcomes[key])
+            assert ".;" not in str(outcomes[key])  # one message, punctuated once
     assert b.state is LeaseState.FAILED and a.state is LeaseState.RELEASED
     assert slurm.overlaps == []
 

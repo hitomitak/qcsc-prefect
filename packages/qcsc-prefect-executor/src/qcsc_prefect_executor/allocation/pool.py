@@ -185,9 +185,11 @@ class HPCAllocationPool:
             with self._lock:
                 record = not self._closing and self._failure is None
                 if record:
+                    # Without the error's final period: the pool's messages go on after it.
+                    reason = str(exc).rstrip(".")
                     self._failure = (
                         f"holder {index + 1} of {len(self.leases)} ({lease.job_name}): "
-                        f"{type(exc).__name__}: {exc}"
+                        f"{type(exc).__name__}: {reason}"
                     )
             if record:
                 _logger().error(f"Allocation pool: {self._failure}")
