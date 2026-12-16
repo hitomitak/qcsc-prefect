@@ -56,6 +56,9 @@ class FakeSlurm:
         self.next_id = 500
         self.start_jobs = True
         self.submit_fails = False  # sbatch fails, no job
+        self.submit_plan: dict[int, dict] = {}  # by sbatch call (1, 2, ...): gate, fail
+        self.overlaps: list[str] = []  # a step launched while another step of its job ran
+        self._ids = threading.Lock()  # holders of a pool submit from threads of their own
         self.submit_raises = False  # the job is accepted, but sbatch's answer is lost
         self.submit_gate: threading.Event | None = None  # sbatch has not answered until set
         self.register_before_gate = False  # the job exists while sbatch has not answered
@@ -82,14 +85,18 @@ class FakeSlurm:
         return timeout is None or self.delay <= timeout
 
     async def submit(self, script, cwd=None, env=None, options=(), timeout=None, **kwargs):
-        self.calls.append(("sbatch", Path(script).name))
+        with self._ids:
+            self.calls.append(("sbatch", Path(script).name))
+            plan = self.submit_plan.get(self.count("sbatch"), {})
         self.submitted = {"env": env, "options": options, "timeout": timeout}
+        if plan.get("gate") is not None:
+            await asyncio.to_thread(plan["gate"].wait, 10)
         if self.submit_hangs:
             await asyncio.sleep(timeout or 0)
             raise SubmitError("sbatch failed") from RuntimeError(
                 f"Command timed out after {timeout} s: sbatch --parsable"
             )
-        if self.submit_fails:
+        if self.submit_fails or plan.get("fail"):
             raise SubmitError("sbatch failed") from RuntimeError(
                 "Command failed: sbatch --parsable holder.slurm rc=1\nstderr:\nInvalid account"
             )
@@ -105,13 +112,20 @@ class FakeSlurm:
 
     def _register(self, script, cwd) -> str:
         name = re.search(r"--job-name=(\S+)", Path(script).read_text()).group(1)
-        jid = str(self.next_id)
-        self.next_id += 1
+        with self._ids:
+            jid = str(self.next_id)
+            self.next_id += 1
         self.jobs[jid] = {"name": name, "state": "PENDING", "lease_dir": Path(cwd), "exit": "0:0"}
         if self.start_jobs:
             self.jobs[jid]["state"] = "RUNNING"
             (Path(cwd) / "started").write_text(f"{jid} node1 0\n")
         return jid
+
+    def start(self, jid: str) -> None:
+        """The queued job ``jid`` starts (with ``start_jobs = False``)."""
+
+        self.jobs[jid]["state"] = "RUNNING"
+        (self.jobs[jid]["lease_dir"] / "started").write_text(f"{jid} node1 0\n")
 
     async def cancel(self, jid, *, timeout=None):
         self.calls.append(("scancel", jid))
@@ -126,6 +140,9 @@ class FakeSlurm:
             return
         if self.scancel_ends_jobs and jid in self.jobs:
             self.jobs[jid]["state"] = "CANCELLED by 1"
+            for proc in list(self.procs.values()):  # its steps end, and their srun with them
+                if proc.job == jid:
+                    proc.scancelled()
             for name, info in list(self.steps.items()):
                 if info.job_id.startswith(f"{jid}.") and not info.terminal:
                     self.steps[name] = JobInfo(job_id=info.job_id, state="CANCELLED by 1")
@@ -187,7 +204,11 @@ class FakeStep:
         self.cmd = cmd
         self._scancelled = False
         with _STEP_IDS:  # steps of other solves start in other threads
-            n = sum(1 for s in slurm.steps.values() if s.job_id.startswith(f"{self.job}."))
+            mine = [s for s in slurm.steps.values() if s.job_id.startswith(f"{self.job}.")]
+            running = [s.job_id for s in mine if s.state == "RUNNING"]
+            if running:
+                slurm.overlaps.append(f"{self.name} started while {running} ran")
+            n = len(mine)
             self.step_id = f"{self.job}.{n}"
             slurm.steps[self.name] = JobInfo(job_id=self.step_id, state="RUNNING")
             slurm.procs[self.step_id] = self
@@ -245,7 +266,9 @@ class FakeStep:
 _STEP_IDS = threading.Lock()
 
 
-def make_lease(tmp_path: Path, slurm: FakeSlurm, **kw) -> HPCAllocation:
+def lease_params(tmp_path: Path, slurm: FakeSlurm, **kw) -> dict:
+    """The arguments of an HPCAllocation on the Slurm stand-in, with fast polls and timeouts."""
+
     backend = SlurmLeaseBackend(
         runtime=slurm, poll_interval=0.01, query_timeout=1.0, launch=slurm.launch()
     )
@@ -266,7 +289,11 @@ def make_lease(tmp_path: Path, slurm: FakeSlurm, **kw) -> HPCAllocation:
         backend=backend,
     )
     params.update(kw)
-    return HPCAllocation(**params)
+    return params
+
+
+def make_lease(tmp_path: Path, slurm: FakeSlurm, **kw) -> HPCAllocation:
+    return HPCAllocation(**lease_params(tmp_path, slurm, **kw))
 
 
 def prepared(
@@ -1224,6 +1251,25 @@ def test_a_holder_lost_under_two_steps_is_closed_once(tmp_path, waits):
     assert all(isinstance(outcomes[k], AllocationLostError) for k in outcomes), outcomes
     assert len(closings(lease)) == 1 and slurm.count("scancel", "500") == 1
     assert lease.state is LeaseState.LOST
+
+
+def test_a_holder_still_queued_at_a_normal_end_is_cancelled_at_once(tmp_path):
+    # It would not read a stop file: the release does not wait release_timeout_s for it.
+    slurm = FakeSlurm()
+    slurm.start_jobs = False
+    lease = make_lease(tmp_path, slurm, acquire_timeout_s=30.0, release_timeout_s=30.0)
+    outcomes: dict = {}
+
+    with lease:
+        solve = _solve_and_keep(lease, prepared(tmp_path), outcomes, "job0")
+        _wait_for(lambda: lease.state is LeaseState.PENDING)
+        asyncio.run(lease.close(failed=False))  # the end of the block, the holder still queued
+        solve.join(10)
+
+    assert [c["graceful"] for c in closings(lease)] == [False]
+    assert slurm.count("scancel", "500") == 1 and slurm.jobs["500"]["state"].startswith("CANC")
+    assert lease.state is LeaseState.RELEASED and record(lease)["unconfirmed"] is None
+    assert isinstance(outcomes["job0"], AllocationLostError)
 
 
 def test_a_job_id_that_sbatch_returns_after_the_name_lookup_is_still_cancelled(tmp_path):

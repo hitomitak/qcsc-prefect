@@ -184,13 +184,15 @@ def uhf_sqd_de(
         n_reps=parameters.circ_params.n_lucj_layers,
     )
 
-    # With [allocation], every solve of the solver block runs inside one allocation of its HPC.
+    # With [allocation], every solve of the solver block runs inside one allocation of its HPC,
+    # or with holders > 1 on whichever of its holders is free.
     lease = nullcontext()
     if parameters.allocation is not None:
         allocation = parameters.allocation
         # A retried trial or walker would solve again in the same allocation.
         require_no_retries(uhf_sqd_de, differential_evolution_trial, walker_sqd)
         lease = hpc_allocation(
+            holders=allocation.holders,
             hpc_profile_block_name=solver.hpc_profile_block_name,
             execution_profile_block_name=solver.execution_profile_block_name,
             work_dir=allocation.work_dir or pathlib.Path(solver.root_dir) / "leases",

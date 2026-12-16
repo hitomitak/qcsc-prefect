@@ -291,6 +291,15 @@ class AllocationParameters(BaseModel):
         title="Holder Memory",
         min_length=1,
     )
+    holders: int = Field(
+        default=1,
+        description=(
+            "Holder jobs of the same size. Above 1, each holder runs one solve at a time, and "
+            "a solve takes whichever holder is free, as soon as that holder runs."
+        ),
+        title="Holders",
+        ge=1,
+    )
     work_dir: str | None = Field(
         default=None,
         description=(
@@ -345,6 +354,11 @@ class AllocationParameters(BaseModel):
             raise ValueError(
                 f"heartbeat_interval_s ({self.heartbeat_interval_s}) must be under half of "
                 f"lease_ttl_s ({self.lease_ttl_s})."
+            )
+        if self.holders > 1 and self.holder_gpus not in (None, 1):
+            raise ValueError(
+                f"with holders = {self.holders}, each holder runs one solve at a time: "
+                f"holder_gpus must be unset or 1 (got {self.holder_gpus})."
             )
         return self
 

@@ -98,6 +98,11 @@ def test_allocation_is_off_by_default_and_takes_the_holder_totals():
     assert (totals.holder_gpus, totals.holder_cpus, totals.holder_memory) == (2, 72, "600G")
     with pytest.raises(ValidationError, match="holder_gpus"):
         AllocationParameters(**one, holder_gpus=0)
+    assert a.holders == 1 and AllocationParameters(**one, holders=2).holders == 2
+    with pytest.raises(ValidationError, match="one solve at a time"):
+        AllocationParameters(**one, holders=2, holder_gpus=2)
+    with pytest.raises(ValidationError, match="holders"):
+        AllocationParameters(**one, holders=0)
     assert (a.acquire_timeout_s, a.lease_ttl_s) == (3600.0, 300)
     assert (a.heartbeat_interval_s, a.holder_poll_s, a.poll_interval_s) == (15.0, 10, 5.0)
     fast = AllocationParameters(**one, holder_poll_s=2, poll_interval_s=1.0)
