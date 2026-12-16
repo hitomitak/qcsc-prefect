@@ -15,9 +15,11 @@ from qcsc_prefect_executor.allocation import (
     AllocationConfigError,
     AllocationError,
     AllocationLostError,
+    HPCAllocation,
     HPCAllocationPool,
     LeaseState,
     current_allocation,
+    hpc_allocation,
 )
 from qcsc_prefect_executor.allocation.pool import Slot
 from test_allocation_lease import (  # noqa: F401  (artifacts: an autouse fixture)
@@ -286,6 +288,20 @@ def test_a_pool_takes_the_solves_of_its_block_pair(tmp_path, monkeypatch):
         )
 
     assert result.exit_status == 0 and result.job_status["AllocationJobID"] in slurm.jobs
+
+
+def test_hpc_allocation_opens_one_lease_or_a_pool_by_the_number_of_holders(tmp_path):
+    slurm = FakeSlurm()
+    with hpc_allocation(**lease_params(tmp_path, slurm)) as one:
+        assert type(one) is HPCAllocation and current_allocation() is one
+    with hpc_allocation(holders=2, **lease_params(tmp_path, slurm)) as pool:
+        assert type(pool) is HPCAllocationPool and current_allocation() is pool
+        assert len(pool.leases) == 2
+    assert current_allocation() is None
+    with pytest.raises(AllocationConfigError, match="holder_gpus must be unset or 1"):
+        with hpc_allocation(holders=2, **lease_params(tmp_path, slurm, holder_gpus=2)):
+            pass
+    assert slurm.calls == []  # nothing was submitted: no solve came
 
 
 def test_pool_arguments_are_checked(tmp_path):

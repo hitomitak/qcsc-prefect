@@ -13,7 +13,7 @@ from qcsc_prefect_executor.allocation.lease import (
     hpc_allocation,
     require_no_retries,
 )
-from qcsc_prefect_executor.allocation.pool import HPCAllocationPool, hpc_allocation_pool
+from qcsc_prefect_executor.allocation.pool import HPCAllocationPool
 
 __all__ = [
     "AllocationConfigError",
@@ -26,6 +26,5 @@ __all__ = [
     "LeaseState",
     "current_allocation",
     "hpc_allocation",
-    "hpc_allocation_pool",
     "require_no_retries",
 ]

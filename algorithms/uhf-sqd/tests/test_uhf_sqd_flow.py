@@ -208,13 +208,7 @@ def slurm_solver(monkeypatch, tmp_path):
         finally:
             inside.clear()
 
-    @contextlib.contextmanager
-    def fake_hpc_allocation_pool(*, holders, **kwargs):
-        with fake_hpc_allocation(holders=holders, pool=True, **kwargs):
-            yield
-
     monkeypatch.setattr(main, "hpc_allocation", fake_hpc_allocation)
-    monkeypatch.setattr(main, "hpc_allocation_pool", fake_hpc_allocation_pool)
     return inputs, opened, solved_inside
 
 
@@ -228,6 +222,7 @@ def test_with_an_allocation_every_solve_runs_inside_one_lease(flow, monkeypatch,
         {
             "hpc_profile_block_name": "hpc-roquo-gpu-sbd-uhf",
             "execution_profile_block_name": "exec-sbd-uhf-roquo-gpu",
+            "holders": 1,
             "work_dir": tmp_path / "work" / "leases",
             "walltime": "01:00:00",
             "step_memory": "300G",
@@ -259,7 +254,7 @@ def test_with_two_holders_the_solves_run_inside_one_pool(flow, monkeypatch, tmp_
     flow(iterations=1, walkers=3, allocation={**ALLOCATION, "holders": 2})
 
     assert len(inputs) == 3 and solved_inside == [True] * 3
-    assert len(opened) == 1 and (opened[0]["pool"], opened[0]["holders"]) == (True, 2)
+    assert len(opened) == 1 and opened[0]["holders"] == 2
     assert opened[0]["walltime"] == "01:00:00" and opened[0]["holder_gpus"] is None
 
 

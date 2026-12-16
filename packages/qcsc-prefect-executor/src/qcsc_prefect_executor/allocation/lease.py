@@ -129,18 +129,34 @@ _CURRENT: ContextVar[HPCAllocation | HPCAllocationPool | None] = ContextVar(
 
 
 def current_allocation() -> HPCAllocation | HPCAllocationPool | None:
-    """The lease (or pool of leases) opened by the innermost ``hpc_allocation`` or
-    ``hpc_allocation_pool`` of this context, if any."""
+    """The lease, or pool of leases, opened by the innermost ``hpc_allocation`` of this
+    context, if any."""
 
     return _CURRENT.get()
 
 
 @contextlib.contextmanager
-def hpc_allocation(**kwargs: Any) -> Iterator[HPCAllocation]:
-    """Open an :class:`HPCAllocation` for the ``with`` block; see its arguments."""
+def hpc_allocation(
+    *, holders: int = 1, **kwargs: Any
+) -> Iterator[HPCAllocation | HPCAllocationPool]:
+    """Open an allocation for the ``with`` block; ``kwargs`` are the arguments of
+    :class:`HPCAllocation`.
 
-    with HPCAllocation(**kwargs) as lease:
-        yield lease
+    With ``holders=1`` (the default) it is one :class:`HPCAllocation`, whose holder the solves
+    may share (``holder_gpus``). With more, it is an
+    :class:`~qcsc_prefect_executor.allocation.pool.HPCAllocationPool` of that many holders of
+    the same size, each running one solve at a time; code that reads the attributes of one
+    holder (``job_id``, ``lease_dir``) must then look at ``pool.leases``.
+    """
+
+    if holders == 1:
+        with HPCAllocation(**kwargs) as lease:
+            yield lease
+        return
+    from qcsc_prefect_executor.allocation.pool import HPCAllocationPool  # pool imports lease
+
+    with HPCAllocationPool(holders=holders, **kwargs) as pool:
+        yield pool
 
 
 def require_no_retries(*tasks_or_flows: Any) -> None:

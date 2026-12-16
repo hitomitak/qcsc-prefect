@@ -144,17 +144,18 @@ and coroutines started with `asyncio.run` see it; processes and other hosts do n
 
 ## Several holders
 
-`hpc_allocation_pool(holders=N, ...)` takes the arguments of `hpc_allocation` and leases `N`
-holder jobs of the same size, one solve at a time each. When the queue is busy, a job of
+`hpc_allocation(holders=N, ...)` with `N` above 1 leases `N` holder jobs of the same size, one
+solve at a time each (`holder_gpus` unset or 1). The other arguments are those of one
+allocation. When the queue is busy, a job of
 several nodes can wait much longer than one-node jobs, and with a pool the solves start as soon
 as the first holder runs. On ROQUO on 2026-12-15, in the two busy rounds of six, a one-node job
 waited 334 s and 540 s, and a two-node job 777 s and 1616 s; the longer of the two came during a
 maintenance that drained 21 nodes. In the quiet rounds, all of them started within seconds.
 
 ```python
-from qcsc_prefect_executor.allocation import hpc_allocation_pool
+from qcsc_prefect_executor.allocation import hpc_allocation
 
-with hpc_allocation_pool(
+with hpc_allocation(
     holders=2,
     hpc_profile_block_name="hpc-roquo-gpu-sbd-uhf",
     execution_profile_block_name="exec-sbd-uhf-roquo-gpu",
@@ -164,6 +165,10 @@ with hpc_allocation_pool(
 ):
     ...  # each solve of this block pair runs on a free holder of the pool
 ```
+
+With `holders=2` or more, the `with` block gets an `HPCAllocationPool` instead of an
+`HPCAllocation`. Its holders are in `pool.leases`; code that reads one holder's `job_id` or
+`lease_dir` reads them there.
 
 From UHF-SQD, set `holders` in `allocation`, for example
 `{"walltime": "01:00:00", "step_memory": "300G", "holders": 2}`.

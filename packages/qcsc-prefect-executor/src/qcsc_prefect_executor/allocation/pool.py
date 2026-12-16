@@ -1,6 +1,6 @@
 """A pool of allocation leases: the solves of a flow run on whichever holder is free.
 
-Opt-in, as ``hpc_allocation``. ``hpc_allocation_pool(holders=2, ...)`` opens ``holders`` leases
+Opt-in. ``hpc_allocation(holders=2, ...)`` opens a pool: ``holders`` leases
 (:class:`~qcsc_prefect_executor.allocation.lease.HPCAllocation`) with the same settings, one
 holder job each, and lends their holders to the solves of the lease's block pair:
 
@@ -23,10 +23,8 @@ number of holders.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import threading
-from collections.abc import Iterator
 from contextvars import Token
 from enum import Enum
 from pathlib import Path
@@ -52,14 +50,6 @@ class Slot(str, Enum):
     STARTING = "STARTING"  # its acquire runs
     FREE = "FREE"
     BUSY = "BUSY"
-
-
-@contextlib.contextmanager
-def hpc_allocation_pool(*, holders: int, **kwargs: Any) -> Iterator[HPCAllocationPool]:
-    """Open an :class:`HPCAllocationPool` of ``holders`` holders for the ``with`` block."""
-
-    with HPCAllocationPool(holders=holders, **kwargs) as pool:
-        yield pool
 
 
 class HPCAllocationPool:
