@@ -10,7 +10,8 @@ holder job each, and lends their holders to the solves of the lease's block pair
   under the pool's lock, runs with ``HPCAllocation.run()`` on that holder, and gives both back;
 - when the acquire of a holder fails, the solves that wait, and those that come later, raise
   ``AllocationLostError``; if no solve was left to learn it, the end of the ``with`` block
-  raises ``AllocationError``;
+  raises ``AllocationError``. A solve running on another holder goes on while the flow does;
+  a flow that ends at the first failure (UHF-SQD's trial does) cancels it with its holder;
 - at the end of the block, every lease is closed with ``HPCAllocation.close()``, together. A
   holder still in the queue is cancelled, and the acquire that this stops is not a failure.
 
@@ -167,21 +168,24 @@ class HPCAllocationPool:
 
     def _start_acquires(self, prepared: Any) -> None:
         """At the first solve: acquire every holder, each in a thread and event loop of its
-        own, with this context (the Prefect run, for logs and artifacts)."""
+        own, with this context (the Prefect run, for logs and artifacts).
+
+        The threads are started and listed under the lock, as a close sets ``_closing`` and
+        takes the list: a close sees only started threads, and none starts after it."""
 
         with self._lock:
             if self._started or self._closing:
                 return
             self._started = True
-        for index, lease in enumerate(self.leases):
-            context = contextvars.copy_context()
-            thread = threading.Thread(
-                target=context.run,
-                args=(asyncio.run, self._acquire_into(index, prepared)),
-                name=f"pool-acquire-{lease.lease_id}",
-            )
-            self._threads.append(thread)
-            thread.start()
+            for index, lease in enumerate(self.leases):
+                context = contextvars.copy_context()
+                thread = threading.Thread(
+                    target=context.run,
+                    args=(asyncio.run, self._acquire_into(index, prepared)),
+                    name=f"pool-acquire-{lease.lease_id}",
+                )
+                thread.start()
+                self._threads.append(thread)
 
     async def _acquire_into(self, index: int, prepared: Any) -> None:
         lease = self.leases[index]
@@ -257,11 +261,12 @@ class HPCAllocationPool:
 
         with self._lock:
             self._closing = True  # from now on, an acquire that ends is not a failure
+            threads = list(self._threads)  # all started, and no more will be
         self._notify()
         results = await asyncio.gather(
             *(lease.close(failed=failed) for lease in self.leases), return_exceptions=True
         )
-        for lease, thread in zip(self.leases, self._threads):
+        for lease, thread in zip(self.leases, threads):
             # A close ends a waiting acquire within a poll; a late sbatch answer is cancelled
             # by its own close, within sbatch's timeout and a step cancel.
             limit = getattr(lease.backend, "submit_timeout", 120.0) + lease.step_cancel_timeout_s

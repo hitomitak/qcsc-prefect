@@ -140,6 +140,9 @@ class FakeSlurm:
             return
         if self.scancel_ends_jobs and jid in self.jobs:
             self.jobs[jid]["state"] = "CANCELLED by 1"
+            for proc in list(self.procs.values()):  # its steps end, and their srun with them
+                if proc.job == jid:
+                    proc.scancelled()
             for name, info in list(self.steps.items()):
                 if info.job_id.startswith(f"{jid}.") and not info.terminal:
                     self.steps[name] = JobInfo(job_id=info.job_id, state="CANCELLED by 1")

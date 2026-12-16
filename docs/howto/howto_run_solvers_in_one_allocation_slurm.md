@@ -175,8 +175,11 @@ From UHF-SQD, set `holders` in `allocation`, for example
   When no holder is free, the solve waits in the flow; this wait is not part of its
   `timeout_seconds`, which counts from the start of its step.
 - **A holder that cannot be acquired fails the flow.** The solves that wait, and those that
-  come later, raise `AllocationLostError`; a solve already running on another holder finishes.
-  If no solve was left to raise it, the end of the `with` block raises `AllocationError`.
+  come later, raise `AllocationLostError`. If no solve was left to raise it, the end of the
+  `with` block raises `AllocationError`. A solve already running on another holder goes on only
+  while the flow does. In UHF-SQD, the trial collects its walkers with
+  `PrefectFutureList.result()`, which raises at the first failure, so the flow leaves the pool
+  at once, and the running solve is cancelled with its holder (`AllocationLostError`).
 - **At the end of the block**, every holder is closed as one lease is. A holder still in the
   queue is cancelled at once, and that is not a failure: a flow whose solves all ran on the
   first holder ends normally.

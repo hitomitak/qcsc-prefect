@@ -164,6 +164,91 @@ def test_a_failed_acquire_fails_the_flow(tmp_path, solves_wait):
     assert slurm.overlaps == []
 
 
+def test_a_flow_that_ends_at_the_first_failure_cancels_the_solve_still_running(tmp_path):
+    # As UHF-SQD's trial does: PrefectFutureList.result() raises the first walker's error at
+    # once, so the flow leaves the pool while a solve still runs on A.
+    slurm = FakeSlurm()
+    slurm.start_jobs = False
+    gate = threading.Event()
+    slurm.submit_plan = {2: {"gate": gate, "fail": True}}
+    slurm.plans = until_released(1)
+    pool = make_pool(tmp_path, slurm)
+    outcomes: dict = {}
+
+    with pytest.raises(AllocationLostError, match="could not be submitted"):
+        with pool:
+            first = _solve_and_keep(pool, prepared(tmp_path, "job0"), outcomes, "job0")
+            _wait_for(lambda: slurm.count("sbatch") == 2 and slurm.jobs)
+            a = next(lease for lease in pool.leases if lease.job_id)
+            slurm.start(a.job_id)
+            _wait_for(lambda: len(slurm.procs) == 1)  # job0 runs on A
+            waiting = _solve_and_keep(pool, prepared(tmp_path, "job1"), outcomes, "job1")
+            gate.set()  # B is rejected
+            waiting.join(10)
+            raise outcomes["job1"]  # the first failure ends the flow
+    first.join(10)
+
+    assert isinstance(outcomes["job0"], AllocationLostError)  # cancelled with its holder
+    assert slurm.jobs[a.job_id]["state"].startswith("CANCELLED")
+    assert slurm.procs[f"{a.job_id}.0"].returncode == 143
+    assert a.state is LeaseState.RELEASED
+
+
+class SpyLock:
+    """The pool's lock, and whether a thread ever had to wait for it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self) -> SpyLock:
+        if not self._lock.acquire(blocking=False):
+            self.contended.set()
+            self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
+
+
+def test_a_close_waits_until_the_acquire_threads_have_started(tmp_path, monkeypatch):
+    slurm = FakeSlurm()
+    slurm.start_jobs = False
+    pool = make_pool(tmp_path, slurm)
+    pool._lock = SpyLock()
+    about_to_start, go = threading.Event(), threading.Event()
+    real_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name.startswith("pool-acquire-"):
+            about_to_start.set()
+            go.wait(10)
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    outcomes: dict = {}
+    errors: list[BaseException] = []
+
+    def close():
+        try:
+            asyncio.run(pool.close(failed=True))
+        except BaseException as exc:
+            errors.append(exc)
+
+    solve = _solve_and_keep(pool, prepared(tmp_path, "job0"), outcomes, "job0")
+    assert about_to_start.wait(5)  # the first acquire thread is not started yet
+    closer = threading.Thread(target=close)
+    closer.start()
+    assert pool._lock.contended.wait(5)  # the close waits: the start is under the lock
+    go.set()
+    closer.join(10)
+    solve.join(10)
+
+    assert errors == []  # no join of a thread that was not started
+    assert len(pool._threads) == 2 and not any(t.is_alive() for t in pool._threads)
+    assert isinstance(outcomes["job0"], AllocationLostError)
+
+
 def test_solves_in_one_work_dir_do_not_run_at_once_on_two_holders(tmp_path):
     slurm = FakeSlurm()  # both holders start at once
     slurm.plans = until_released(1)
