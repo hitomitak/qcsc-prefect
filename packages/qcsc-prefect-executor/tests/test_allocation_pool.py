@@ -162,7 +162,6 @@ def test_a_failed_acquire_fails_the_flow(tmp_path, solves_wait):
         for key in ("job1", "job2"):
             assert isinstance(outcomes[key], AllocationLostError), outcomes[key]
             assert b.job_name in str(outcomes[key])
-            assert ".;" not in str(outcomes[key])  # one message, punctuated once
     assert b.state is LeaseState.FAILED and a.state is LeaseState.RELEASED
     assert slurm.overlaps == []
 
@@ -250,6 +249,22 @@ def test_a_close_waits_until_the_acquire_threads_have_started(tmp_path, monkeypa
     assert errors == []  # no join of a thread that was not started
     assert len(pool._threads) == 2 and not any(t.is_alive() for t in pool._threads)
     assert isinstance(outcomes["job0"], AllocationLostError)
+
+
+def test_a_queue_timeout_is_told_to_the_waiting_solve_in_one_sentence(tmp_path):
+    # The lease's message ends with a period ("...; it was cancelled."); the pool's goes on.
+    slurm = FakeSlurm()
+    slurm.start_jobs = False  # neither holder starts
+    pool = make_pool(tmp_path, slurm, acquire_timeout_s=0.3)
+
+    with pytest.raises(AllocationError, match="could not be acquired"):
+        with pool:
+            with pytest.raises(AllocationLostError) as lost:
+                asyncio.run(pool.run(prepared(tmp_path)))
+
+    message = str(lost.value)
+    assert "did not start within 0.3 s; it was cancelled; no step was started." in message
+    assert ".;" not in message
 
 
 def test_solves_in_one_work_dir_do_not_run_at_once_on_two_holders(tmp_path):
