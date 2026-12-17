@@ -135,9 +135,29 @@ def current_allocation() -> HPCAllocation | HPCAllocationPool | None:
     return _CURRENT.get()
 
 
+def check_holder_settings(*, holders: int, solves_per_holder: int, holder_gpus: int | None) -> None:
+    """Raise ``AllocationConfigError`` for holders that cannot serve their solves: the one
+    check of these settings, for ``hpc_allocation()``, the pool and the flows' parameters."""
+
+    if holders < 1:
+        raise AllocationConfigError(f"holders must be at least 1: {holders!r}")
+    if solves_per_holder < 1:
+        raise AllocationConfigError(f"solves_per_holder must be at least 1: {solves_per_holder!r}")
+    if holders == 1 and solves_per_holder != 1:
+        raise AllocationConfigError(
+            "solves_per_holder applies to holders > 1; the solves of one holder share it "
+            "through Slurm (holder_gpus)"
+        )
+    if (holder_gpus or 1) < solves_per_holder:  # each solve of a holder takes one GPU
+        raise AllocationConfigError(
+            f"solves_per_holder={solves_per_holder} needs holder_gpus of at least "
+            f"{solves_per_holder}, not {holder_gpus!r}"
+        )
+
+
 @contextlib.contextmanager
 def hpc_allocation(
-    *, holders: int = 1, **kwargs: Any
+    *, holders: int = 1, solves_per_holder: int = 1, **kwargs: Any
 ) -> Iterator[HPCAllocation | HPCAllocationPool]:
     """Open an allocation for the ``with`` block; ``kwargs`` are the arguments of
     :class:`HPCAllocation`.
@@ -145,17 +165,21 @@ def hpc_allocation(
     With ``holders=1`` (the default) it is one :class:`HPCAllocation`, whose holder the solves
     may share (``holder_gpus``). With more, it is an
     :class:`~qcsc_prefect_executor.allocation.pool.HPCAllocationPool` of that many holders of
-    the same size, each running one solve at a time; code that reads the attributes of one
-    holder (``job_id``, ``lease_dir``) must then look at ``pool.leases``.
+    the same size, each running up to ``solves_per_holder`` solves at a time (1 by default);
+    code that reads the attributes of one holder (``job_id``, ``lease_dir``) must then look at
+    ``pool.leases``.
     """
 
+    check_holder_settings(
+        holders=holders, solves_per_holder=solves_per_holder, holder_gpus=kwargs.get("holder_gpus")
+    )
     if holders == 1:
         with HPCAllocation(**kwargs) as lease:
             yield lease
         return
     from qcsc_prefect_executor.allocation.pool import HPCAllocationPool  # pool imports lease
 
-    with HPCAllocationPool(holders=holders, **kwargs) as pool:
+    with HPCAllocationPool(holders=holders, solves_per_holder=solves_per_holder, **kwargs) as pool:
         yield pool
 
 

@@ -185,7 +185,7 @@ def uhf_sqd_de(
     )
 
     # With [allocation], every solve of the solver block runs inside one allocation of its HPC,
-    # or with holders > 1 on whichever of its holders is free.
+    # or with holders > 1 on whichever of its holders has room.
     lease = nullcontext()
     if parameters.allocation is not None:
         allocation = parameters.allocation
@@ -193,6 +193,7 @@ def uhf_sqd_de(
         require_no_retries(uhf_sqd_de, differential_evolution_trial, walker_sqd)
         lease = hpc_allocation(
             holders=allocation.holders,
+            solves_per_holder=allocation.solves_per_holder,
             hpc_profile_block_name=solver.hpc_profile_block_name,
             execution_profile_block_name=solver.execution_profile_block_name,
             work_dir=allocation.work_dir or pathlib.Path(solver.root_dir) / "leases",

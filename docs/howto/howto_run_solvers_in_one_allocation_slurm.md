@@ -96,7 +96,8 @@ parameters = FlowParameters(
 | `holder_gpus` | the solver's | `--gpus-per-node` of the holder. Each solve still takes its own GPU, so this is how many solve at once |
 | `holder_cpus` | the solver's `ompthreads` | `--cpus-per-task` of the holder, which is then one task (`--ntasks=1`, whatever the HPC profile's tasks). Each solve still takes its `ompthreads` |
 | `holder_memory` | the HPC profile's | `--mem` of the holder. It must hold `step_memory` |
-| `holders` | 1 | holder jobs of that size. Above 1, each holder runs one solve at a time (`holder_gpus` unset or 1), and a solve takes whichever holder is free; see [Several holders](#several-holders) |
+| `holders` | 1 | holder jobs of that size. Above 1, a solve takes whichever holder has room; see [Several holders](#several-holders) |
+| `solves_per_holder` | 1 | with `holders` above 1: solves that one holder runs at once, one GPU each. `holder_gpus` must be at least this |
 | `work_dir` | `<solver root_dir>/leases` | the lease directory (`lease.json`, `heartbeat`, `stop`, `holder.slurm`) |
 | `acquire_timeout_s` | 3600 | `sbatch` and the queue together; the holder is cancelled if it has not started after this long |
 | `lease_ttl_s` | 300 | the holder ends itself when the heartbeat has not changed for this long |
@@ -144,9 +145,10 @@ and coroutines started with `asyncio.run` see it; processes and other hosts do n
 
 ## Several holders
 
-`hpc_allocation(holders=N, ...)` with `N` above 1 leases `N` holder jobs of the same size, one
-solve at a time each (`holder_gpus` unset or 1). The other arguments are those of one
-allocation. When the queue is busy, a job of
+`hpc_allocation(holders=N, ...)` with `N` above 1 leases `N` holder jobs of the same size.
+Each runs up to `solves_per_holder` solves at a time (1 by default), one GPU each, so
+`holder_gpus` must be at least `solves_per_holder`. Slurm places a holder's solves on its GPUs,
+CPUs and memory, as for one holder. The other arguments are those of one allocation. When the queue is busy, a job of
 several nodes can wait much longer than one-node jobs, and with a pool the solves start as soon
 as the first holder runs. On ROQUO on 2026-12-15, in the two busy rounds of six, a one-node job
 waited 334 s and 540 s, and a two-node job 777 s and 1616 s; the longer of the two came during a
@@ -171,14 +173,16 @@ With `holders=2` or more, the `with` block gets an `HPCAllocationPool` instead o
 `lease_dir` reads them there.
 
 From UHF-SQD, set `holders` in `allocation`, for example
-`{"walltime": "01:00:00", "step_memory": "300G", "holders": 2}`.
+`{"walltime": "01:00:00", "step_memory": "300G", "holders": 2}`, or two solves on each of two
+2-GPU holders with `"holders": 2, "holder_gpus": 2, "solves_per_holder": 2`.
 
 - **The holders are submitted at the first solve**, all of them, each acquired in a thread of
   its own. No solve waits for a particular holder.
-- **A solve takes a free holder.** It takes the first holder that runs and is not busy, with its
-  `work_dir`, under one lock, so no holder runs two solves and no two solves share a `work_dir`.
-  When no holder is free, the solve waits in the flow; this wait is not part of its
-  `timeout_seconds`, which counts from the start of its step.
+- **A solve takes a place on a holder.** It takes the first holder that runs and has fewer than
+  `solves_per_holder` solves, with its `work_dir`, under one lock, so no holder runs more than
+  `solves_per_holder` solves and no two solves share a `work_dir`. It gives both back when it
+  ends, also with an error. When no holder has room, the solve waits in the flow; this wait is
+  not part of its `timeout_seconds`, which counts from the start of its step.
 - **A holder that cannot be acquired fails the flow.** The solves that wait, and those that
   come later, raise `AllocationLostError`. If no solve was left to raise it, the end of the
   `with` block raises `AllocationError`. A solve already running on another holder goes on only

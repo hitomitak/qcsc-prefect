@@ -223,6 +223,7 @@ def test_with_an_allocation_every_solve_runs_inside_one_lease(flow, monkeypatch,
             "hpc_profile_block_name": "hpc-roquo-gpu-sbd-uhf",
             "execution_profile_block_name": "exec-sbd-uhf-roquo-gpu",
             "holders": 1,
+            "solves_per_holder": 1,
             "work_dir": tmp_path / "work" / "leases",
             "walltime": "01:00:00",
             "step_memory": "300G",
@@ -251,11 +252,12 @@ def test_four_walkers_over_two_trials_share_one_lease(flow, monkeypatch, tmp_pat
 def test_with_two_holders_the_solves_run_inside_one_pool(flow, monkeypatch, tmp_path):
     inputs, opened, solved_inside = slurm_solver(monkeypatch, tmp_path)
 
-    flow(iterations=1, walkers=3, allocation={**ALLOCATION, "holders": 2})
+    shared = {"holders": 2, "holder_gpus": 2, "solves_per_holder": 2}
+    flow(iterations=1, walkers=3, allocation={**ALLOCATION, **shared})
 
     assert len(inputs) == 3 and solved_inside == [True] * 3
-    assert len(opened) == 1 and opened[0]["holders"] == 2
-    assert opened[0]["walltime"] == "01:00:00" and opened[0]["holder_gpus"] is None
+    assert len(opened) == 1 and {k: opened[0][k] for k in shared} == shared
+    assert opened[0]["walltime"] == "01:00:00"
 
 
 def test_without_an_allocation_no_lease_is_opened(flow, monkeypatch, tmp_path):

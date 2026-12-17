@@ -21,7 +21,7 @@ from qcsc_prefect_executor.allocation import (
     current_allocation,
     hpc_allocation,
 )
-from qcsc_prefect_executor.allocation.pool import Slot
+from qcsc_prefect_executor.allocation import pool as pool_mod
 from test_allocation_lease import (  # noqa: F401  (artifacts: an autouse fixture)
     FakeSlurm,
     _solve_and_keep,
@@ -33,8 +33,12 @@ from test_allocation_lease import (  # noqa: F401  (artifacts: an autouse fixtur
 )
 
 
-def make_pool(tmp_path: Path, slurm: FakeSlurm, holders: int = 2, **kw) -> HPCAllocationPool:
-    return HPCAllocationPool(holders=holders, **lease_params(tmp_path, slurm, **kw))
+def make_pool(
+    tmp_path: Path, slurm: FakeSlurm, holders: int = 2, solves_per_holder: int = 1, **kw
+) -> HPCAllocationPool:
+    return HPCAllocationPool(
+        holders=holders, solves_per_holder=solves_per_holder, **lease_params(tmp_path, slurm, **kw)
+    )
 
 
 def queued(pool: HPCAllocationPool) -> None:
@@ -66,11 +70,12 @@ def test_the_first_holder_to_start_serves_and_the_second_gives_the_next_free_slo
         slurm.start(a.job_id)  # A starts first: a solve begins on it, without waiting for B
         _wait_for(lambda: len(slurm.procs) == 1)
         assert [proc.job for proc in slurm.procs.values()] == [a.job_id]
-        assert b.state is LeaseState.PENDING and pool._slots == [Slot.BUSY, Slot.STARTING]
+        assert b.state is LeaseState.PENDING
+        assert (pool._ready, pool._solves) == ([True, False], [1, 0])
 
         slurm.start(b.job_id)  # B starts while A is busy: the next solve takes B
         _wait_for(lambda: len(slurm.procs) == 2)
-        assert f"{b.job_id}.0" in slurm.procs and pool._slots == [Slot.BUSY, Slot.BUSY]
+        assert f"{b.job_id}.0" in slurm.procs and pool._solves == [1, 1]
 
         slurm.procs[f"{a.job_id}.0"].plan["until"].set()  # A is free: the last solve takes A
         _wait_for(lambda: len(slurm.procs) == 3)
@@ -85,6 +90,54 @@ def test_the_first_holder_to_start_serves_and_the_second_gives_the_next_free_slo
     assert all(lease.state is LeaseState.RELEASED for lease in pool.leases)
     assert [c["graceful"] for lease in pool.leases for c in closings(lease)] == [True, True]
     assert current_allocation() is None
+
+
+def test_each_holder_runs_up_to_solves_per_holder_at_once(tmp_path, monkeypatch):
+    slurm = FakeSlurm()
+    slurm.start_jobs = False
+    slurm.plans = until_released(5)
+    pool = make_pool(tmp_path, slurm, solves_per_holder=2, holder_gpus=2)
+    full_and_waiting = threading.Event()  # a solve waits while every place is taken
+    real_wait = pool_mod._wait_event
+
+    async def wait(event, **kwargs):
+        if pool._solves == [2, 2]:
+            full_and_waiting.set()
+        return await real_wait(event, **kwargs)
+
+    monkeypatch.setattr(pool_mod, "_wait_event", wait)
+    outcomes: dict = {}
+
+    with pool:
+        threads = [
+            _solve_and_keep(pool, prepared(tmp_path, f"job{i}"), outcomes, f"job{i}")
+            for i in range(5)
+        ]
+        queued(pool)
+        a, b = pool.leases
+        slurm.start(a.job_id)  # A runs: two solves at once on it, without waiting for B
+        _wait_for(lambda: len(slurm.procs) == 2)
+        assert {proc.job for proc in slurm.procs.values()} == {a.job_id}
+        assert pool._solves == [2, 0] and slurm.peak == {a.job_id: 2}
+
+        slurm.start(b.job_id)  # B runs: two more, four in all
+        _wait_for(lambda: len(slurm.procs) == 4)
+        assert pool._solves == [2, 2] and slurm.peak == {a.job_id: 2, b.job_id: 2}
+        assert full_and_waiting.wait(5)  # the fifth waits for a place in the pool
+        assert len(outcomes) == 0 and len(slurm.procs) == 4
+
+        slurm.procs[f"{b.job_id}.0"].plan["until"].set()  # one place on B is free again
+        _wait_for(lambda: len(slurm.procs) == 5)
+        assert f"{b.job_id}.2" in slurm.procs and pool._solves == [2, 2]
+        for proc in list(slurm.procs.values()):
+            proc.plan["until"].set()
+        for thread in threads:
+            thread.join(10)
+
+    assert all(o.exit_status == 0 for o in outcomes.values()), outcomes
+    assert slurm.peak == {a.job_id: 2, b.job_id: 2}  # never more than two on a holder
+    assert pool._solves == [0, 0] and pool._work_dirs == set()
+    assert all(lease.state is LeaseState.RELEASED for lease in pool.leases)
 
 
 def test_solves_wait_for_the_free_holder_while_the_other_stays_queued(tmp_path):
@@ -104,7 +157,7 @@ def test_solves_wait_for_the_free_holder_while_the_other_stays_queued(tmp_path):
         slurm.start(a.job_id)  # B never starts
         for k in range(3):  # one solve at a time on A
             _wait_for(lambda k=k: len(slurm.procs) == k + 1)
-            assert pool._slots == [Slot.BUSY, Slot.STARTING]
+            assert (pool._ready, pool._solves) == ([True, False], [1, 0])
             slurm.procs[f"{a.job_id}.{k}"].plan["until"].set()
         for thread in threads:
             thread.join(10)
@@ -194,6 +247,8 @@ def test_a_flow_that_ends_at_the_first_failure_cancels_the_solve_still_running(t
     assert slurm.jobs[a.job_id]["state"].startswith("CANCELLED")
     assert slurm.procs[f"{a.job_id}.0"].returncode == 143
     assert a.state is LeaseState.RELEASED
+    # job0 took a place on A and ended with an error: the place and its work_dir came back.
+    assert pool._solves == [0, 0] and pool._work_dirs == set()
 
 
 class SpyLock:
@@ -276,7 +331,7 @@ def test_solves_in_one_work_dir_do_not_run_at_once_on_two_holders(tmp_path):
     with pool:
         first = _solve_and_keep(pool, prepared(tmp_path, "job0"), outcomes, "first")
         _wait_for(lambda: len(slurm.procs) == 1)
-        _wait_for(lambda: Slot.FREE in pool._slots)  # the other holder is free
+        _wait_for(lambda: all(pool._ready) and 0 in pool._solves)  # the other holder is free
         with pytest.raises(AllocationConfigError, match="work_dir of its own"):
             asyncio.run(pool.run(prepared(tmp_path, "job0")))
         next(iter(slurm.procs.values())).plan["until"].set()
@@ -314,8 +369,15 @@ def test_hpc_allocation_opens_one_lease_or_a_pool_by_the_number_of_holders(tmp_p
         assert type(pool) is HPCAllocationPool and current_allocation() is pool
         assert len(pool.leases) == 2
     assert current_allocation() is None
-    with pytest.raises(AllocationConfigError, match="holder_gpus must be unset or 1"):
-        with hpc_allocation(holders=2, **lease_params(tmp_path, slurm, holder_gpus=2)):
+    with hpc_allocation(
+        holders=2, solves_per_holder=2, **lease_params(tmp_path, slurm, holder_gpus=2)
+    ) as pool:
+        assert pool.solves_per_holder == 2
+    with pytest.raises(AllocationConfigError, match="holder_gpus of at least 2"):
+        with hpc_allocation(holders=2, solves_per_holder=2, **lease_params(tmp_path, slurm)):
+            pass
+    with pytest.raises(AllocationConfigError, match="applies to holders > 1"):
+        with hpc_allocation(solves_per_holder=2, **lease_params(tmp_path, slurm, holder_gpus=2)):
             pass
     assert slurm.calls == []  # nothing was submitted: no solve came
 
@@ -324,5 +386,8 @@ def test_pool_arguments_are_checked(tmp_path):
     slurm = FakeSlurm()
     with pytest.raises(AllocationConfigError, match="holders must be at least 1"):
         make_pool(tmp_path, slurm, holders=0)
-    with pytest.raises(AllocationConfigError, match="holder_gpus must be unset or 1"):
-        make_pool(tmp_path, slurm, holder_gpus=2)
+    with pytest.raises(AllocationConfigError, match="solves_per_holder must be at least 1"):
+        make_pool(tmp_path, slurm, solves_per_holder=0)
+    with pytest.raises(AllocationConfigError, match="holder_gpus of at least 2"):
+        make_pool(tmp_path, slurm, solves_per_holder=2, holder_gpus=1)
+    assert make_pool(tmp_path, slurm).solves_per_holder == 1  # #101's pool, by default

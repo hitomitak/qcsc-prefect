@@ -8,6 +8,7 @@ backward compatible. The defaults of the remaining fields are the source's.
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from qcsc_prefect_executor.allocation import AllocationConfigError, check_holder_settings
 
 from .uhf import DEFAULT_UHF_CACHE_DIR
 
@@ -294,10 +295,20 @@ class AllocationParameters(BaseModel):
     holders: int = Field(
         default=1,
         description=(
-            "Holder jobs of the same size. Above 1, each holder runs one solve at a time, and "
-            "a solve takes whichever holder is free, as soon as that holder runs."
+            "Holder jobs of the same size. Above 1, each holder runs up to solves_per_holder "
+            "solves at a time, and a solve takes whichever holder has room, as soon as that "
+            "holder runs."
         ),
         title="Holders",
+        ge=1,
+    )
+    solves_per_holder: int = Field(
+        default=1,
+        description=(
+            "With holders > 1: solves that one holder runs at once, one GPU each; holder_gpus "
+            "must be at least this."
+        ),
+        title="Solves per Holder",
         ge=1,
     )
     work_dir: str | None = Field(
@@ -355,11 +366,14 @@ class AllocationParameters(BaseModel):
                 f"heartbeat_interval_s ({self.heartbeat_interval_s}) must be under half of "
                 f"lease_ttl_s ({self.lease_ttl_s})."
             )
-        if self.holders > 1 and self.holder_gpus not in (None, 1):
-            raise ValueError(
-                f"with holders = {self.holders}, each holder runs one solve at a time: "
-                f"holder_gpus must be unset or 1 (got {self.holder_gpus})."
+        try:  # the allocation's own check, before the flow starts
+            check_holder_settings(
+                holders=self.holders,
+                solves_per_holder=self.solves_per_holder,
+                holder_gpus=self.holder_gpus,
             )
+        except AllocationConfigError as exc:
+            raise ValueError(str(exc)) from exc
         return self
 
 

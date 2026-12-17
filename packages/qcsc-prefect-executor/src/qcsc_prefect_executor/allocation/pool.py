@@ -6,8 +6,9 @@ holder job each, and lends their holders to the solves of the lease's block pair
 
 - the first solve starts the acquire of every holder, each in a thread of its own; no solve
   acquires. A holder serves solves as soon as it runs, without waiting for the others;
-- a holder runs one solve at a time. A solve takes a free holder and its ``work_dir`` together
-  under the pool's lock, runs with ``HPCAllocation.run()`` on that holder, and gives both back;
+- a holder runs up to ``solves_per_holder`` solves at a time (1 by default). A solve takes a
+  free place on a running holder and its ``work_dir`` together under the pool's lock, runs
+  with ``HPCAllocation.run()`` on that holder, and gives both back;
 - when the acquire of a holder fails, the solves that wait, and those that come later, raise
   ``AllocationLostError``; if no solve was left to learn it, the end of the ``with`` block
   raises ``AllocationError``. A solve running on another holder goes on while the flow does;
@@ -15,9 +16,9 @@ holder job each, and lends their holders to the solves of the lease's block pair
 - at the end of the block, every lease is closed with ``HPCAllocation.close()``, together. A
   holder still in the queue is cancelled, and the acquire that this stops is not a failure.
 
-The pool tracks only whether each holder is starting, free or busy; each lease keeps its own
-holder, record, heartbeat and close. Scope: Slurm, one GPU per holder and per solve, a fixed
-number of holders.
+The pool tracks only whether each holder is ready and how many solves it has taken; each lease
+keeps its own holder, record, heartbeat and close, and Slurm places the solves of a holder on
+its GPUs. Scope: Slurm, one GPU per solve, a fixed number of holders.
 """
 
 from __future__ import annotations
@@ -26,7 +27,6 @@ import asyncio
 import contextvars
 import threading
 from contextvars import Token
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -42,14 +42,9 @@ from qcsc_prefect_executor.allocation.lease import (
     _logger,
     _run_sync,
     _wait_event,
+    check_holder_settings,
 )
 from qcsc_prefect_executor.slurm.run import SlurmRunResult
-
-
-class Slot(str, Enum):
-    STARTING = "STARTING"  # its acquire runs
-    FREE = "FREE"
-    BUSY = "BUSY"
 
 
 class HPCAllocationPool:
@@ -58,21 +53,22 @@ class HPCAllocationPool:
 
     Args:
         holders: Number of holder jobs.
+        solves_per_holder: Solves that one holder runs at once, each with one of its GPUs:
+            ``holder_gpus`` must be at least this.
         **kwargs: The arguments of :class:`HPCAllocation`, the same for every holder.
-            ``holder_gpus`` must be unset or 1: a holder of the pool runs one solve at a time.
     """
 
-    def __init__(self, *, holders: int, **kwargs: Any) -> None:
-        if holders < 1:
-            raise AllocationConfigError(f"holders must be at least 1: {holders!r}")
-        if kwargs.get("holder_gpus") not in (None, 1):
-            raise AllocationConfigError(
-                "a holder of a pool runs one solve at a time: holder_gpus must be unset or 1, "
-                f"not {kwargs['holder_gpus']!r}"
-            )
+    def __init__(self, *, holders: int, solves_per_holder: int = 1, **kwargs: Any) -> None:
+        check_holder_settings(
+            holders=holders,
+            solves_per_holder=solves_per_holder,
+            holder_gpus=kwargs.get("holder_gpus"),
+        )
+        self.solves_per_holder = solves_per_holder
         self.leases = [HPCAllocation(**kwargs) for _ in range(holders)]
         self._lock = threading.Lock()  # every field below; held briefly
-        self._slots = [Slot.STARTING] * holders
+        self._ready = [False] * holders  # its acquire succeeded
+        self._solves = [0] * holders  # solves that took it and have not given it back
         self._work_dirs: set[Path] = set()  # of the solves that hold a holder
         self._failure: str | None = None  # the first failed acquire, unless the pool closed
         self._closing = False
@@ -195,14 +191,13 @@ class HPCAllocationPool:
                 _logger().error(f"Allocation pool: {self._failure}")
         else:
             with self._lock:
-                if self._slots[index] is Slot.STARTING:
-                    self._slots[index] = Slot.FREE
+                self._ready[index] = True
         finally:
             self._notify()
 
     async def _take(self, work_dir: Path) -> int:
-        """A free, running holder for the solve, with its ``work_dir``, both under the lock;
-        waits until one is free, and raises when none can be."""
+        """A place on a running holder for the solve, with its ``work_dir``, both under the
+        lock; waits until one is free, and raises when none can be."""
 
         while True:
             with self._lock:
@@ -219,8 +214,12 @@ class HPCAllocationPool:
                         "at the same time needs a work_dir of its own."
                     )
                 for index, lease in enumerate(self.leases):
-                    if self._slots[index] is Slot.FREE and lease.state is LeaseState.RUNNING:
-                        self._slots[index] = Slot.BUSY
+                    if (
+                        self._ready[index]
+                        and lease.state is LeaseState.RUNNING
+                        and self._solves[index] < self.solves_per_holder
+                    ):
+                        self._solves[index] += 1
                         self._work_dirs.add(work_dir)
                         return index
                 if all(lease.state in _ENDED for lease in self.leases):
@@ -233,8 +232,7 @@ class HPCAllocationPool:
 
     def _give_back(self, index: int, work_dir: Path) -> None:
         with self._lock:
-            if self._slots[index] is Slot.BUSY:
-                self._slots[index] = Slot.FREE
+            self._solves[index] -= 1
             self._work_dirs.discard(work_dir)
         self._notify()
 

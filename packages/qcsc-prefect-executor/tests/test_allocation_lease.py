@@ -58,6 +58,7 @@ class FakeSlurm:
         self.submit_fails = False  # sbatch fails, no job
         self.submit_plan: dict[int, dict] = {}  # by sbatch call (1, 2, ...): gate, fail
         self.overlaps: list[str] = []  # a step launched while another step of its job ran
+        self.peak: dict[str, int] = {}  # by job: the most steps that ran at once
         self._ids = threading.Lock()  # holders of a pool submit from threads of their own
         self.submit_raises = False  # the job is accepted, but sbatch's answer is lost
         self.submit_gate: threading.Event | None = None  # sbatch has not answered until set
@@ -208,6 +209,7 @@ class FakeStep:
             running = [s.job_id for s in mine if s.state == "RUNNING"]
             if running:
                 slurm.overlaps.append(f"{self.name} started while {running} ran")
+            slurm.peak[self.job] = max(slurm.peak.get(self.job, 0), len(running) + 1)
             n = len(mine)
             self.step_id = f"{self.job}.{n}"
             slurm.steps[self.name] = JobInfo(job_id=self.step_id, state="RUNNING")

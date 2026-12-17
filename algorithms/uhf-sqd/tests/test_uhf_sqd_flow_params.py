@@ -99,8 +99,12 @@ def test_allocation_is_off_by_default_and_takes_the_holder_totals():
     with pytest.raises(ValidationError, match="holder_gpus"):
         AllocationParameters(**one, holder_gpus=0)
     assert a.holders == 1 and AllocationParameters(**one, holders=2).holders == 2
-    with pytest.raises(ValidationError, match="one solve at a time"):
-        AllocationParameters(**one, holders=2, holder_gpus=2)
+    shared = AllocationParameters(**one, holders=2, holder_gpus=2, solves_per_holder=2)
+    assert (a.solves_per_holder, shared.solves_per_holder) == (1, 2)
+    with pytest.raises(ValidationError, match="holder_gpus of at least 2"):
+        AllocationParameters(**one, holders=2, solves_per_holder=2)
+    with pytest.raises(ValidationError, match="applies to holders > 1"):
+        AllocationParameters(**one, holder_gpus=2, solves_per_holder=2)
     with pytest.raises(ValidationError, match="holders"):
         AllocationParameters(**one, holders=0)
     assert (a.acquire_timeout_s, a.lease_ttl_s) == (3600.0, 300)
