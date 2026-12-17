@@ -146,11 +146,9 @@ and coroutines started with `asyncio.run` see it; processes and other hosts do n
 ## Several holders
 
 `hpc_allocation(holders=N, ...)` with `N` above 1 leases `N` holder jobs of the same size.
-Each runs up to `solves_per_holder` solves at a time (1 by default), one GPU each, so
-`holder_gpus` must be at least `solves_per_holder`. Slurm places a holder's solves on its GPUs,
-CPUs and memory, as for one holder. The other arguments are those of one allocation. When the queue is busy, a job of
-several nodes can wait much longer than one-node jobs, and with a pool the solves start as soon
-as the first holder runs. On ROQUO on 2026-12-15, in the two busy rounds of six, a one-node job
+The other arguments are those of one allocation. When the queue is busy, a job of several nodes
+can wait much longer than one-node jobs, and with a pool the solves start as soon as the first
+holder runs. On ROQUO on 2026-12-15, in the two busy rounds of six, a one-node job
 waited 334 s and 540 s, and a two-node job 777 s and 1616 s; the longer of the two came during a
 maintenance that drained 21 nodes. In the quiet rounds, all of them started within seconds.
 
@@ -173,8 +171,34 @@ With `holders=2` or more, the `with` block gets an `HPCAllocationPool` instead o
 `lease_dir` reads them there.
 
 From UHF-SQD, set `holders` in `allocation`, for example
-`{"walltime": "01:00:00", "step_memory": "300G", "holders": 2}`, or two solves on each of two
-2-GPU holders with `"holders": 2, "holder_gpus": 2, "solves_per_holder": 2`.
+`{"walltime": "01:00:00", "step_memory": "300G", "holders": 2}`.
+
+**Several solves on each holder.** `solves_per_holder` (1 by default) is how many solves the
+pool gives one holder at a time. It is an upper bound that the pool keeps; the GPUs, CPUs and
+memory of the holder are Slurm's to place, as for one holder. So size the holder for that many
+solves: each solve takes one GPU (`holder_gpus` must be at least `solves_per_holder`), and give
+the holder that many times one solve's CPUs and `step_memory` as well. On ROQUO, where one
+solve takes 36 CPUs and 300G, two solves on each of two holders are:
+
+```python
+allocation={
+    "walltime": "01:00:00",
+    "step_memory": "300G",
+    "holders": 2,
+    "solves_per_holder": 2,
+    "holder_gpus": 2,
+    "holder_cpus": 72,
+    "holder_memory": "600G",
+}
+```
+
+A solve can then wait in two places:
+
+- **In the pool**, when every holder already has `solves_per_holder` solves. This wait is not
+  part of the solve's `timeout_seconds`.
+- **In Slurm**, after the pool gave it a holder, when that holder has too few free CPUs or too
+  little memory left for its step: `srun` waits until a step of that holder ends. This wait is
+  part of `timeout_seconds`, which counts from the start of `srun`.
 
 - **The holders are submitted at the first solve**, all of them, each acquired in a thread of
   its own. No solve waits for a particular holder.
@@ -182,7 +206,7 @@ From UHF-SQD, set `holders` in `allocation`, for example
   `solves_per_holder` solves, with its `work_dir`, under one lock, so no holder runs more than
   `solves_per_holder` solves and no two solves share a `work_dir`. It gives both back when it
   ends, also with an error. When no holder has room, the solve waits in the flow; this wait is
-  not part of its `timeout_seconds`, which counts from the start of its step.
+  not part of its `timeout_seconds`, which counts from the start of its `srun`.
 - **A holder that cannot be acquired fails the flow.** The solves that wait, and those that
   come later, raise `AllocationLostError`. If no solve was left to raise it, the end of the
   `with` block raises `AllocationError`. A solve already running on another holder goes on only

@@ -97,21 +97,12 @@ def test_each_holder_runs_up_to_solves_per_holder_at_once(tmp_path, monkeypatch)
     slurm.start_jobs = False
     slurm.plans = until_released(5)
     pool = make_pool(tmp_path, slurm, solves_per_holder=2, holder_gpus=2)
-    full_and_waiting = threading.Event()  # a solve waits while every place is taken
-    real_wait = pool_mod._wait_event
-
-    async def wait(event, **kwargs):
-        if pool._solves == [2, 2]:
-            full_and_waiting.set()
-        return await real_wait(event, **kwargs)
-
-    monkeypatch.setattr(pool_mod, "_wait_event", wait)
     outcomes: dict = {}
 
     with pool:
         threads = [
             _solve_and_keep(pool, prepared(tmp_path, f"job{i}"), outcomes, f"job{i}")
-            for i in range(5)
+            for i in range(4)
         ]
         queued(pool)
         a, b = pool.leases
@@ -123,8 +114,18 @@ def test_each_holder_runs_up_to_solves_per_holder_at_once(tmp_path, monkeypatch)
         slurm.start(b.job_id)  # B runs: two more, four in all
         _wait_for(lambda: len(slurm.procs) == 4)
         assert pool._solves == [2, 2] and slurm.peak == {a.job_id: 2, b.job_id: 2}
-        assert full_and_waiting.wait(5)  # the fifth waits for a place in the pool
-        assert len(outcomes) == 0 and len(slurm.procs) == 4
+
+        fifth_waits = threading.Event()  # every place is taken: only the fifth can wait now
+        real_wait = pool_mod._wait_event
+
+        async def wait(event, **kwargs):
+            fifth_waits.set()
+            return await real_wait(event, **kwargs)
+
+        monkeypatch.setattr(pool_mod, "_wait_event", wait)
+        threads.append(_solve_and_keep(pool, prepared(tmp_path, "job4"), outcomes, "job4"))
+        assert fifth_waits.wait(5)  # it waits in the pool for a place
+        assert len(slurm.procs) == 4 and outcomes == {}
 
         slurm.procs[f"{b.job_id}.0"].plan["until"].set()  # one place on B is free again
         _wait_for(lambda: len(slurm.procs) == 5)
@@ -134,7 +135,7 @@ def test_each_holder_runs_up_to_solves_per_holder_at_once(tmp_path, monkeypatch)
         for thread in threads:
             thread.join(10)
 
-    assert all(o.exit_status == 0 for o in outcomes.values()), outcomes
+    assert all(o.exit_status == 0 for o in outcomes.values()) and len(outcomes) == 5, outcomes
     assert slurm.peak == {a.job_id: 2, b.job_id: 2}  # never more than two on a holder
     assert pool._solves == [0, 0] and pool._work_dirs == set()
     assert all(lease.state is LeaseState.RELEASED for lease in pool.leases)
