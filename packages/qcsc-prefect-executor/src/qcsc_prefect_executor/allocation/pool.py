@@ -9,6 +9,9 @@ holder job each, and lends their holders to the solves of the lease's block pair
 - a holder runs up to ``solves_per_holder`` solves at a time (1 by default). A solve takes a
   free place on a running holder and its ``work_dir`` together under the pool's lock, runs
   with ``HPCAllocation.run()`` on that holder, and gives both back;
+- a solve whose holder has too little time left for its walltime (``AllocationExpiringError``,
+  before its step starts) moves to another running holder with room, if there is one, and
+  raises that error otherwise;
 - when the acquire of a holder fails, the solves that wait, and those that come later, raise
   ``AllocationLostError``; if no solve was left to learn it, the end of the ``with`` block
   raises ``AllocationError``. A solve running on another holder goes on while the flow does;
@@ -35,6 +38,7 @@ from qcsc_prefect_executor.allocation.lease import (
     _ENDED,
     AllocationConfigError,
     AllocationError,
+    AllocationExpiringError,
     AllocationLostError,
     HPCAllocation,
     LeaseState,
@@ -141,14 +145,24 @@ class HPCAllocationPool:
         self._start_acquires(prepared)
         work_dir = Path(prepared.work_dir)
         index = await self._take(work_dir)
+        too_short: set[int] = set()  # holders with too little time left for this solve only
         try:
-            return await self.leases[index].run(
-                prepared,
-                execution_profile_overrides=execution_profile_overrides,
-                submit_env=submit_env,
-                timeout_seconds=timeout_seconds,
-                metrics_artifact_key=metrics_artifact_key,
-            )
+            while True:
+                try:
+                    return await self.leases[index].run(
+                        prepared,
+                        execution_profile_overrides=execution_profile_overrides,
+                        submit_env=submit_env,
+                        timeout_seconds=timeout_seconds,
+                        metrics_artifact_key=metrics_artifact_key,
+                    )
+                except AllocationExpiringError:  # raised before its step started
+                    too_short.add(index)
+                    other = await self._take(work_dir, moving_from=index, exclude=too_short)
+                    if other is None:
+                        raise
+                    index = other  # the place to give back is now on the other holder
+                    self._notify()  # the place left on the short holder is free for others
         finally:
             self._give_back(index, work_dir)
 
@@ -195,9 +209,19 @@ class HPCAllocationPool:
         finally:
             self._notify()
 
-    async def _take(self, work_dir: Path) -> int:
+    async def _take(
+        self,
+        work_dir: Path,
+        *,
+        moving_from: int | None = None,
+        exclude: frozenset[int] | set[int] = frozenset(),
+    ) -> int | None:
         """A place on a running holder for the solve, with its ``work_dir``, both under the
-        lock; waits until one is free, and raises when none can be."""
+        lock; waits until one is free, and raises when none can be.
+
+        With ``moving_from``, the solve already holds a place there and its ``work_dir``: the
+        place moves to another holder not in ``exclude``, under the same lock, and without a
+        free holder it returns None at once instead of waiting."""
 
         while True:
             with self._lock:
@@ -207,7 +231,7 @@ class HPCAllocationPool:
                     )
                 if self._closing:
                     raise AllocationLostError("The pool is closed; no step was started.")
-                if work_dir in self._work_dirs:
+                if moving_from is None and work_dir in self._work_dirs:
                     # step.sh, step.id (the cancel of the step) and the output files are there.
                     raise AllocationConfigError(
                         f"Another solve of this pool runs in {work_dir}; each solve that runs "
@@ -215,13 +239,19 @@ class HPCAllocationPool:
                     )
                 for index, lease in enumerate(self.leases):
                     if (
-                        self._ready[index]
+                        index not in exclude
+                        and self._ready[index]
                         and lease.state is LeaseState.RUNNING
                         and self._solves[index] < self.solves_per_holder
                     ):
                         self._solves[index] += 1
-                        self._work_dirs.add(work_dir)
+                        if moving_from is None:
+                            self._work_dirs.add(work_dir)
+                        else:
+                            self._solves[moving_from] -= 1
                         return index
+                if moving_from is not None:
+                    return None
                 if all(lease.state in _ENDED for lease in self.leases):
                     states = ", ".join(lease.state.value for lease in self.leases)
                     raise AllocationLostError(

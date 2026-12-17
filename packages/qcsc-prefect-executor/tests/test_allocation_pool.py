@@ -14,6 +14,7 @@ from qcsc_prefect_executor import from_blocks
 from qcsc_prefect_executor.allocation import (
     AllocationConfigError,
     AllocationError,
+    AllocationExpiringError,
     AllocationLostError,
     HPCAllocation,
     HPCAllocationPool,
@@ -51,6 +52,20 @@ def until_released(n: int) -> list[dict]:
     """Plans of n steps that run until their event is set."""
 
     return [{"until": threading.Event()} for _ in range(n)]
+
+
+def steps_on(slurm: FakeSlurm, job_id: str) -> int:
+    """Steps launched (srun) on the holder job ``job_id``."""
+
+    return sum(1 for proc in slurm.procs.values() if proc.job == job_id)
+
+
+def short_of_time(slurm: FakeSlurm, job_id: str) -> None:
+    """The holder has 10 min left, and the solves of ``prepared`` may take 20 (+1)."""
+
+    slurm.jobs[job_id]["elapsed"] = "00:50:00"
+    # A solve that kept choosing this holder would fail here instead of hanging the test.
+    slurm.query_limit = slurm.count("scontrol") + 50
 
 
 def test_the_first_holder_to_start_serves_and_the_second_gives_the_next_free_slot(tmp_path):
@@ -321,6 +336,80 @@ def test_a_queue_timeout_is_told_to_the_waiting_solve_in_one_sentence(tmp_path):
     message = str(lost.value)
     assert "did not start within 0.3 s; it was cancelled; no step was started." in message
     assert ".;" not in message
+
+
+def test_a_solve_moves_off_a_holder_short_of_time_before_its_step(tmp_path):
+    slurm = FakeSlurm()
+    slurm.start_jobs = False
+    pool = make_pool(tmp_path, slurm, solves_per_holder=2, holder_gpus=2)
+    outcomes: dict = {}
+
+    with pool:
+        warm_up = _solve_and_keep(pool, prepared(tmp_path, "warm-up"), outcomes, "warm-up")
+        queued(pool)  # the warm-up solve has started the acquires
+        a, b = pool.leases
+        slurm.start(a.job_id)
+        slurm.start(b.job_id)
+        warm_up.join(10)
+        _wait_for(lambda: all(pool._ready))
+        assert outcomes["warm-up"].exit_status == 0
+        steps = {lease.job_id: steps_on(slurm, lease.job_id) for lease in pool.leases}
+        asked_a = slurm.count("scontrol", a.job_id)
+        short_of_time(slurm, a.job_id)
+
+        # A runs with two free places: the solve takes A first, and leaves it for its time only.
+        moved = asyncio.run(pool.run(prepared(tmp_path, "moved")))
+
+        assert moved.exit_status == 0 and moved.job_id.startswith(b.job_id + ".")
+        assert slurm.count("scontrol", a.job_id) > asked_a  # A's time was looked at
+        assert steps_on(slurm, a.job_id) == steps[a.job_id]  # no srun on A
+        assert steps_on(slurm, b.job_id) == steps[b.job_id] + 1  # one srun on B
+        assert pool._solves == [0, 0] and pool._work_dirs == set()
+
+        # The judgement was that solve's own: a solve that fits in A's 10 minutes runs on A.
+        fits = asyncio.run(pool.run(prepared(tmp_path, "fits", profile={"walltime": "00:05:00"})))
+        assert fits.exit_status == 0 and fits.job_id.startswith(a.job_id + ".")
+
+    assert all(lease.state is LeaseState.RELEASED for lease in pool.leases)
+
+
+@pytest.mark.parametrize("other", ["queued", "full"])
+def test_a_solve_short_of_time_raises_at_once_when_no_other_holder_has_room(tmp_path, other):
+    slurm = FakeSlurm()
+    slurm.start_jobs = False
+    slurm.plans = until_released(1) if other == "full" else []
+    pool = make_pool(tmp_path, slurm)  # one place on each holder
+    outcomes: dict = {}
+
+    with pool:
+        first = _solve_and_keep(pool, prepared(tmp_path, "first"), outcomes, "first")
+        queued(pool)  # the first solve has started the acquires
+        a, b = pool.leases
+        if other == "queued":  # the first solve ran on A and ended; B stays in the queue
+            slurm.start(a.job_id)
+            first.join(10)
+        else:  # the first solve holds B's one place; then A runs
+            slurm.start(b.job_id)
+            _wait_for(lambda: len(slurm.procs) == 1)
+            slurm.start(a.job_id)
+            _wait_for(lambda: pool._ready[0])
+        steps_a = steps_on(slurm, a.job_id)
+        short_of_time(slurm, a.job_id)
+
+        with pytest.raises(AllocationExpiringError, match="No step was started"):
+            # At most 5 s: a solve that waited for a place would end in a TimeoutError.
+            asyncio.run(asyncio.wait_for(pool.run(prepared(tmp_path, "short")), 5))
+
+        assert steps_on(slurm, a.job_id) == steps_a  # no srun on A
+        if other == "full":  # nothing of the short solve is left; the first one's still is
+            assert pool._solves == [0, 1] and pool._work_dirs == {tmp_path / "first"}
+            slurm.procs[f"{b.job_id}.0"].plan["until"].set()
+            first.join(10)
+        else:
+            assert pool._solves == [0, 0] and pool._work_dirs == set()
+
+    assert outcomes["first"].exit_status == 0
+    assert pool._solves == [0, 0] and pool._work_dirs == set()
 
 
 def test_solves_in_one_work_dir_do_not_run_at_once_on_two_holders(tmp_path):

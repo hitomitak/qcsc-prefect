@@ -207,6 +207,12 @@ A solve can then wait in two places:
   `solves_per_holder` solves and no two solves share a `work_dir`. It gives both back when it
   ends, also with an error. When no holder has room, the solve waits in the flow; this wait is
   not part of its `timeout_seconds`, which counts from the start of its `srun`.
+- **A holder with too little time left passes the solve on.** Before a step starts, its holder
+  is checked as for one holder: the time left must cover the solve's walltime and 60 s. If it
+  does not (`AllocationExpiringError`), the solve moves, before any `srun`, to another running
+  holder with room, and the place it leaves is free for the other solves. A holder found short
+  for one solve stays a candidate for the others. When no other holder runs with room, the solve
+  does not wait: it raises that `AllocationExpiringError`.
 - **A holder that cannot be acquired fails the flow.** The solves that wait, and those that
   come later, raise `AllocationLostError`. If no solve was left to raise it, the end of the
   `with` block raises `AllocationError`. A solve already running on another holder goes on only
@@ -233,7 +239,7 @@ Each holder has its own lease directory and record (`lease.json`).
 | The flow fails or is cancelled | The holder is cancelled at once, and its end is confirmed within `cancel_budget_s` (15 s by default, every Slurm command included, and the wait for a close that a solve has begun). If that budget ends first, the flow goes on and says that the end is not confirmed, while the solve's close goes on. A solve that has not started its step by then starts none (`AllocationLostError`), even if Slurm still shows the holder running |
 | `lease.json` or the stop file cannot be written later | The cancel goes on; a release without a stop file cancels the holder |
 | The flow process is killed | The steps end with their `srun`, and the holder ends after `lease_ttl_s` |
-| Too little walltime is left for the next solve | `AllocationExpiringError`; no step is started |
+| Too little walltime is left for the next solve | `AllocationExpiringError`; no step is started. In a pool, the solve first moves to another running holder with room, if there is one |
 | The holder ends during a solve | `AllocationLostError` |
 | Slurm does not answer | Nothing is taken as success. What could not be confirmed is written to `unconfirmed` in `lease.json` |
 

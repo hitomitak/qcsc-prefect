@@ -72,8 +72,9 @@ class FakeSlurm:
         self.started: list[tuple[str, float, float | None]] = []  # command, start, timeout
         self.submitted: dict = {}
         self.launch_env: dict | None = None
-        self.time_limit = "01:00:00"
+        self.time_limit = "01:00:00"  # of every job, unless the job has its own
         self.elapsed = "00:01:00"
+        self.query_limit: int | None = None  # scontrol fails beyond this many queries
         self.memory = "400000M"
 
     async def _slow(self, command: str, timeout: float | None) -> bool:
@@ -150,6 +151,8 @@ class FakeSlurm:
 
     async def query_job(self, jid, *, timeout=None):
         self.calls.append(("scontrol", jid))
+        if self.query_limit is not None and self.count("scontrol") > self.query_limit:
+            raise RuntimeError(f"more than {self.query_limit} scontrol queries")
         if not await self._slow("scontrol", timeout):
             return JobInfo(job_id=jid, state=UNKNOWN)
         job = self.jobs.get(jid)
@@ -162,8 +165,8 @@ class FakeSlurm:
             job_id=jid,
             state=job["state"],
             exit_code=job["exit"],
-            elapsed=self.elapsed,
-            time_limit=self.time_limit,
+            elapsed=job.get("elapsed", self.elapsed),
+            time_limit=job.get("time_limit", self.time_limit),
             node_list="node1",
             memory=self.memory,
         )
