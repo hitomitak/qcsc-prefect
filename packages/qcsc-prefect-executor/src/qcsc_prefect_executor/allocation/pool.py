@@ -145,6 +145,7 @@ class HPCAllocationPool:
         self._start_acquires(prepared)
         work_dir = Path(prepared.work_dir)
         index = await self._take(work_dir)
+        assert index is not None  # a first take waits for a place or raises; only a move gives None
         too_short: set[int] = set()  # holders with too little time left for this solve only
         try:
             while True:
